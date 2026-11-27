@@ -163,11 +163,13 @@ const betSchema = new mongoose.Schema({
   settled: { type: Boolean, default: false, index: true },
   result: { type: String, enum: ['WON', 'LOST', 'PENDING'], default: 'PENDING' },
   payout: { type: Number, default: 0 },
+  outboxStatus: { type: String, enum: ['PENDING', 'SUCCESS', 'RETIRED'], default: 'PENDING' },
   time: { type: Date, default: Date.now }
 });
 
 betSchema.index({ userId: 1, time: -1 });
 betSchema.index({ roundId: 1, settled: 1 });
+betSchema.index({ outboxStatus: 1 });
 
 const transactionSchema = new mongoose.Schema({
   userId: { type: String, required: true, index: true },
@@ -189,12 +191,21 @@ const transactionSchema = new mongoose.Schema({
   roundId: { type: String, index: true },
   winningColor: { type: String },
   userColor: { type: String },
-  idempotencyKey: { type: String, unique: true, sparse: true, index: true },
+  idempotencyKey: { type: String },
   createdAt: { type: Date, default: Date.now, index: true }
 });
 
 transactionSchema.index({ userId: 1, createdAt: -1 });
 transactionSchema.index({ status: 1, type: 1 });
+transactionSchema.index(
+  { userId: 1, idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      idempotencyKey: { $type: "string" }
+    }
+  }
+);
 
 const roundSchema = new mongoose.Schema({
   roundId: { type: String, unique: true, index: true },
@@ -244,6 +255,10 @@ const roundSchema = new mongoose.Schema({
     purple: Number, // KOBO
     blue: Number // KOBO
   },
+  settlementMasterId: String,
+  settlementEpoch: Number,
+  settledAt: Date,
+  runId: String,
   createdAt: { type: Date, default: Date.now, index: true }
 });
 
@@ -251,6 +266,39 @@ roundSchema.index({ createdAt: -1 });
 roundSchema.index({ winner: 1 });
 roundSchema.index({ winningColor: 1 });
 roundSchema.index({ isForced: 1 });
+
+const masterControlSchema = new mongoose.Schema({
+  key: { type: String, default: "active_master", unique: true },
+  epoch: { type: Number, default: 0, required: true },
+  masterInstanceId: { type: String, required: true },
+  leaseExpiresAt: { type: Date, required: true },
+  updatedAt: { type: Date, default: Date.now }
+});
+
+const activeRoundSchema = new mongoose.Schema({
+  roundId: { type: String, required: true, unique: true, index: true },
+  activeSlot: { type: String, default: "active" },
+  status: { type: String, enum: ['betting', 'locked', 'result', 'completed'], default: 'betting', index: true },
+  settlementStatus: { type: String, enum: ['PENDING', 'PROCESSING', 'COMPLETED'], default: 'PENDING', index: true },
+  settlementOwnerId: { type: String },
+  settlementLeaseExpiresAt: { type: Date },
+  fencingEpoch: { type: Number, default: 0 },
+  startedAtMs: { type: Number, required: true },
+  lockAtMs: { type: Number, required: true },
+  resultAtMs: { type: Number, required: true },
+  endsAtMs: { type: Number, required: true },
+  lockAtDate: { type: Date, required: true, index: true },
+  betCount: { type: Number, default: 0 },
+  totalWageredKobo: { type: Number, default: 0 },
+  winner: { type: String },
+  serverSeed: { type: String },
+  serverSeedHash: { type: String },
+  clientSeed: { type: String },
+  stateVersion: { type: Number, default: 1 },
+  createdAt: { type: Date, default: Date.now }
+});
+
+activeRoundSchema.index({ activeSlot: 1 }, { unique: true, sparse: true });
 
 const globalStateSchema = new mongoose.Schema({
     key: { type: String, default: "current" },
@@ -275,6 +323,8 @@ module.exports = {
   Transaction: mongoose.model('Transaction', transactionSchema),
   GlobalState: mongoose.model('GlobalState', globalStateSchema),
   Round: mongoose.model('Round', roundSchema),
+  ActiveRound: mongoose.model('ActiveRound', activeRoundSchema),
+  MasterControl: mongoose.model('MasterControl', masterControlSchema),
   Config: mongoose.model('Config', configSchema),
   Campaign: mongoose.model('Campaign', campaignSchema),
   Bonus: mongoose.model('Bonus', bonusSchema),

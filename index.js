@@ -1,4 +1,14 @@
-require('dotenv').config();
+require('dotenv').config({ path: require('path').join(__dirname, '.env') });
+
+if (process.env.NODE_ENV === 'production') {
+    if (process.env.ALLOW_TEST_HOOKS === 'true' || process.env.TEST_TOKEN_1) {
+        console.error("❌ [SECURITY FATAL] Test hooks or test tokens are enabled in production environment! Aborting startup.");
+        process.exit(1);
+    }
+}
+
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
@@ -12,7 +22,7 @@ const { Server } = require("socket.io");
 const { createAdapter } = require("@socket.io/redis-adapter");
 const { createClient } = require("redis");
 const Joi = require('joi');
-const { User, Bet, Transaction, GlobalState, Round, SupportTicket, TicketMessage, ReferralHistory, ReferralTransaction, Config, Bonus, Campaign } = require("./models");
+const { User, Bet, Transaction, GlobalState, Round, ActiveRound, MasterControl, SupportTicket, TicketMessage, ReferralHistory, ReferralTransaction, Config, Bonus, Campaign } = require("./models");
 const { createNotification } = require("./utils/notificationHelper");
 const { generateReferralCode } = require("./utils/referralHelper");
 const { processReferralReward } = require("./utils/referralProcessor");
@@ -26,8 +36,36 @@ dns.setServers(['8.8.8.8', '8.8.4.4']);
 const PORT = process.env.PORT || 3000;
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
 const MONGO_URI = process.env.MONGO_URI;
-const REDIS_URL = process.env.REDIS_URL || "redis://localhost:6379";
+const REDIS_URL = process.env.REDIS_URL || "redis://127.0.0.1:6379";
+
+if (!MONGO_URI) {
+    console.error("❌ [STARTUP FATAL] MONGO_URI is missing from environment variables or .env file. Aborting startup.");
+    process.exit(1);
+}
 const INSTANCE_ID = crypto.randomBytes(8).toString('hex');
+
+// =======================
+// READINESS STATE
+// =======================
+let serverReady = false;
+let gameReady = false;
+let financialReady = false;
+
+function checkGameReadiness(req, res, next) {
+    if (!serverReady || !gameReady) {
+        res.set('Retry-After', '2');
+        return res.status(503).json({ success: false, error: "Game service is currently initializing or recovering. Please try again." });
+    }
+    next();
+}
+
+function checkFinancialReadiness(req, res, next) {
+    if (!serverReady || !financialReady) {
+        res.set('Retry-After', '2');
+        return res.status(503).json({ success: false, error: "Financial transactional service is currently initializing or recovering. Please try again." });
+    }
+    next();
+}
 
 // External APIs
 const paystackAxios = axios.create({
@@ -39,6 +77,114 @@ const paystackAxios = axios.create({
 // LEADER ELECTION STATE
 // =======================
 let isMaster = false;
+let myFencingEpoch = 0;
+
+function isValidGameState(state) {
+    if (!state || typeof state !== 'object') return false;
+    const { roundId, status, startedAtMs, lockAtMs, resultAtMs, endsAtMs, stateVersion } = state;
+    if (typeof roundId !== 'string' || !roundId.trim()) return false;
+    if (!['betting', 'locked', 'result', 'completed'].includes(status)) return false;
+    if (typeof startedAtMs !== 'number' || !Number.isFinite(startedAtMs)) return false;
+    if (typeof lockAtMs !== 'number' || !Number.isFinite(lockAtMs)) return false;
+    if (typeof resultAtMs !== 'number' || !Number.isFinite(resultAtMs)) return false;
+    if (typeof endsAtMs !== 'number' || !Number.isFinite(endsAtMs)) return false;
+    if (typeof stateVersion !== 'number' || !Number.isFinite(stateVersion) || stateVersion < 1) return false;
+    if (!(startedAtMs <= lockAtMs && lockAtMs <= resultAtMs && resultAtMs <= endsAtMs)) return false;
+    return true;
+}
+
+async function claimMongoDBLeadership(instanceId) {
+    const now = new Date();
+    const leaseExpiresAt = new Date(now.getTime() + 5000);
+
+    const existingMaster = await MasterControl.findOne({ key: "active_master" });
+    if (existingMaster && existingMaster.masterInstanceId && existingMaster.masterInstanceId !== instanceId && existingMaster.leaseExpiresAt > now) {
+        return null;
+    }
+
+    try {
+        const masterDoc = await MasterControl.findOneAndUpdate(
+            {
+                key: "active_master",
+                $or: [
+                    { leaseExpiresAt: { $lt: now } },
+                    { masterInstanceId: { $exists: false } }
+                ]
+            },
+            {
+                $inc: { epoch: 1 },
+                $set: { masterInstanceId: instanceId, leaseExpiresAt, updatedAt: now }
+            },
+            { upsert: true, new: true }
+        );
+        if (masterDoc && masterDoc.masterInstanceId === instanceId) {
+            myFencingEpoch = masterDoc.epoch;
+            return masterDoc.epoch;
+        }
+    } catch (e) {
+        if (e.code === 11000) {
+            const recheck = await MasterControl.findOne({ key: "active_master" });
+            if (recheck && recheck.masterInstanceId === instanceId) {
+                myFencingEpoch = recheck.epoch;
+                return recheck.epoch;
+            }
+            return null;
+        }
+        console.error("❌ Leadership Claim Error:", e.message);
+        throw e;
+    }
+    return null;
+}
+
+async function renewMongoDBLeadership(instanceId, epoch) {
+    if (!epoch || epoch <= 0) return false;
+    const now = new Date();
+    const leaseExpiresAt = new Date(now.getTime() + 10000);
+
+    try {
+        const renewed = await MasterControl.findOneAndUpdate(
+            {
+                key: "active_master",
+                masterInstanceId: instanceId,
+                epoch: epoch
+            },
+            {
+                $set: { leaseExpiresAt, updatedAt: now }
+            },
+            { new: true }
+        );
+        return !!renewed;
+    } catch (e) {
+        console.error("❌ Leadership Renewal Error:", e.message);
+    }
+    return false;
+}
+
+async function verifyMasterControlWrite(session) {
+    const now = new Date();
+
+    // A protected transaction may only proceed while this process already owns
+    // the current, unexpired lease at its exact fencing epoch. Lease acquisition
+    // belongs exclusively to claimMongoDBLeadership(), which increments epoch.
+    // Never reclaim or rewrite an expired lease from inside a protected write.
+    const currentMaster = await MasterControl.findOneAndUpdate(
+        {
+            key: "active_master",
+            masterInstanceId: INSTANCE_ID,
+            epoch: myFencingEpoch,
+            leaseExpiresAt: { $gt: now }
+        },
+        {
+            $set: { updatedAt: now }
+        },
+        { session, new: true }
+    );
+
+    if (!currentMaster) {
+        throw new Error("Fenced out: Stale master attempted protected write");
+    }
+    return currentMaster;
+}
 
 // =======================
 // REDIS SETUP
@@ -47,62 +193,318 @@ const pubClient = createClient({ url: REDIS_URL });
 const subClient = pubClient.duplicate();
 const stateSubClient = pubClient.duplicate();
 
+const poolCache = {};
+const poolGenerations = {};
+let historicalRoundCache = { data: null, timestamp: 0, generation: 0 };
+let historyGeneration = 0;
+const ROUND_CACHE_TTL = 1500;
+
+const invalidationSub = createClient({ url: REDIS_URL });
+invalidationSub.on('error', (err) => console.error("❌ Invalidation Redis Error:", err));
+
+async function broadcastInvalidation(type, roundId = null) {
+    if (type === 'pool' && roundId) {
+        poolGenerations[roundId] = (poolGenerations[roundId] || 0) + 1;
+        delete poolCache[roundId];
+        try { await pubClient.publish('pool_invalidation_channel', JSON.stringify({ type: 'pool', roundId })); } catch (e) {}
+    } else if (type === 'history') {
+        historyGeneration++;
+        historicalRoundCache = { data: null, timestamp: 0, generation: historyGeneration };
+        try { await pubClient.publish('pool_invalidation_channel', JSON.stringify({ type: 'history' })); } catch (e) {}
+    }
+}
+
+const userProfileCache = {};
+const userProfileGenerations = {};
+const PROFILE_CACHE_TTL = 1000; // 1 second
+
+async function invalidateUserProfile(userId) {
+    userProfileGenerations[userId] = (userProfileGenerations[userId] || 0) + 1;
+    delete userProfileCache[userId];
+    try {
+        await pubClient.publish('pool_invalidation_channel', JSON.stringify({ type: 'profile', userId }));
+    } catch (e) {}
+}
+
+async function getUserProfileMetadata(userId) {
+    const readStartTimestamp = Date.now();
+    const cacheExpiresAt = readStartTimestamp + PROFILE_CACHE_TTL;
+    const genBefore = userProfileGenerations[userId] || 0;
+
+    if (userProfileCache[userId] && userProfileCache[userId].generation === genBefore) {
+        if (Date.now() < userProfileCache[userId].cacheExpiresAt) {
+            return userProfileCache[userId].metadata;
+        }
+    }
+
+    try {
+        const userDoc = await User.findOne({ userId }).select('playStreak referralCode').lean().read('primary');
+        const queryCompletionTimestamp = Date.now();
+        const genAfter = userProfileGenerations[userId] || 0;
+
+        const metadata = {
+            playStreak: userDoc ? (userDoc.playStreak || 0) : 0,
+            referralCode: userDoc ? userDoc.referralCode : null
+        };
+
+        if (genBefore !== genAfter || queryCompletionTimestamp - readStartTimestamp > PROFILE_CACHE_TTL) {
+            return metadata;
+        }
+
+        userProfileCache[userId] = {
+            metadata,
+            timestamp: readStartTimestamp,
+            cacheExpiresAt,
+            generation: genAfter
+        };
+
+        return metadata;
+    } catch (e) {
+        console.warn(`⚠️ [${INSTANCE_ID}] User profile metadata query failed for ${userId}:`, e.message);
+        return { playStreak: 0, referralCode: null };
+    }
+}
+
+const redisRateLimitStore = {
+    init: function(options) {
+        this.windowMs = options.windowMs;
+    },
+    increment: async function(key) {
+        const redisKey = `ratelimit:${key}`;
+        if (!pubClient.isOpen || !pubClient.isReady) {
+            throw new Error("Rate limiting service unavailable (Redis disconnected)");
+        }
+        try {
+            const totalHits = await pubClient.incr(redisKey);
+            if (totalHits === 1) {
+                await pubClient.expire(redisKey, Math.ceil(this.windowMs / 1000));
+            }
+            return { totalHits, resetTime: new Date(Date.now() + this.windowMs) };
+        } catch (e) {
+            throw new Error("Rate limiting service unavailable: " + e.message);
+        }
+    },
+    decrement: async function(key) {
+        try {
+            await pubClient.decr(`ratelimit:${key}`);
+        } catch (e) {}
+    },
+    resetKey: async function(key) {
+        try {
+            await pubClient.del(`ratelimit:${key}`);
+        } catch (e) {}
+    }
+};
+
+const strictLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => req.user?.uid || req.ip,
+    store: redisRateLimitStore,
+    message: { success: false, error: "Rate limit exceeded, please try again later." }
+});
+
 // Error listeners to capture and log any Redis client exceptions
 [pubClient, subClient, stateSubClient].forEach(client => {
     client.on('error', (err) => console.error("❌ Redis Client Exception:", err));
 });
 
-async function electLeader() {
-    const lockKey = 'game_master_lock';
-    const ttl = 5000;
+let isElecting = false;
+async function electLeader(isStartup = false) {
+    if (isElecting) return;
+    isElecting = true;
     try {
-        const result = await pubClient.set(lockKey, INSTANCE_ID, { PX: ttl, NX: true });
-        if (result === 'OK') {
-            if (!isMaster) console.log(`👑 [${INSTANCE_ID}] Elected as GAME MASTER`);
-            isMaster = true;
-        } else {
-            const currentLockOwner = await pubClient.get(lockKey);
-            if (currentLockOwner === INSTANCE_ID) {
-                await pubClient.pExpire(lockKey, ttl);
+        if (!isMaster) {
+            const epoch = await claimMongoDBLeadership(INSTANCE_ID);
+            if (epoch !== null) {
+                console.log(`👑 [${INSTANCE_ID}] Elected as GAME MASTER (Epoch: ${epoch})`);
                 isMaster = true;
+                gameReady = true;
+                financialReady = true;
+                try {
+                    await recoverOrInitializeActiveRound();
+                } catch (recoveryErr) {
+                    console.error(`❌ [${INSTANCE_ID}] Master recovery/initialization failed:`, recoveryErr.message);
+                    isMaster = false;
+                    gameReady = false;
+                    financialReady = false;
+                    try {
+                        await MasterControl.findOneAndUpdate(
+                            {
+                                key: "active_master",
+                                masterInstanceId: INSTANCE_ID,
+                                epoch: epoch
+                            },
+                            {
+                                $set: { leaseExpiresAt: new Date(Date.now() - 60000), updatedAt: new Date() }
+                            }
+                        );
+                    } catch (cleanupErr) {
+                        console.error(`❌ [${INSTANCE_ID}] Failed to release expired lease:`, cleanupErr.message);
+                    }
+                    throw recoveryErr;
+                }
             } else {
-                if (isMaster) console.log(`🛰 [${INSTANCE_ID}] Stepping down to REPLICA (New Master: ${currentLockOwner})`);
+                // Ordinary replica outcome
+                if (isStartup) {
+                    console.log(`🛰 [${INSTANCE_ID}] Started as REPLICA (Establishing active round readiness via DB/Redis...)`);
+                    let replicaReady = false;
+                    const startTime = Date.now();
+                    while (Date.now() - startTime < 10000) {
+                        try {
+                            const activeRound = await ActiveRound.findOne({ activeSlot: "active" });
+                            if (activeRound && isValidGameState(activeRound)) {
+                                hydrateGameState(activeRound);
+                                replicaReady = true;
+                                console.log(`✅ [${INSTANCE_ID}] Replica synced valid active round: ${activeRound.roundId}`);
+                                break;
+                            }
+                        } catch (dbErr) {
+                            console.error(`❌ [${INSTANCE_ID}] Replica database sync error:`, dbErr.message);
+                            throw dbErr;
+                        }
+
+                        if (game && isValidGameState(game)) {
+                            replicaReady = true;
+                            console.log(`✅ [${INSTANCE_ID}] Replica received valid game state via Redis broadcast: ${game.roundId}`);
+                            break;
+                        }
+
+                        await new Promise(res => setTimeout(res, 500));
+                    }
+
+                    if (!replicaReady) {
+                        throw new Error(`Replica startup failed: Timed out waiting for a valid active round from MongoDB or Redis broadcast.`);
+                    }
+                    gameReady = true;
+                    financialReady = true;
+                }
+            }
+        } else {
+            const renewed = await renewMongoDBLeadership(INSTANCE_ID, myFencingEpoch);
+            if (renewed) {
+                isMaster = true;
+                gameReady = true;
+                financialReady = true;
+            } else {
+                console.log(`🛰 [${INSTANCE_ID}] Leadership renewal failed; stepping down to REPLICA`);
                 isMaster = false;
+                gameReady = !!(game && isValidGameState(game));
+                financialReady = mongoose.connection.readyState === 1;
             }
         }
-    } catch (e) { isMaster = false; }
+    } catch (e) {
+        if (isMaster) {
+            console.log(`🛰 [${INSTANCE_ID}] Stepping down to REPLICA: ${e.message}`);
+            isMaster = false;
+            gameReady = false;
+            financialReady = false;
+        }
+        if (isStartup) {
+            throw e;
+        }
+    } finally {
+        isElecting = false;
+    }
 }
 
-async function initRedis() {
+let isSubscribed = false;
+
+async function setupStateSubscription() {
+    if (isSubscribed) return;
     try {
-        await Promise.all([pubClient.connect(), subClient.connect(), stateSubClient.connect()]);
-        console.log(`✅ Redis Connected`);
         await stateSubClient.subscribe('game_state_updates', (message) => {
             if (!isMaster) {
-                const updatedGame = JSON.parse(message);
-                if (game.roundId !== updatedGame.roundId || Math.abs(game.time - updatedGame.time) > 1) {
-                    game = updatedGame;
-                } else {
-                    game.time = updatedGame.time;
-                    game.status = updatedGame.status;
-                    game.bettingLocked = updatedGame.bettingLocked;
-                    game.winner = updatedGame.winner;
-                    game.forcedWinner = updatedGame.forcedWinner;
-                    game.forcedBy = updatedGame.forcedBy;
-                    game.isForced = updatedGame.isForced;
-                    game.timeline = updatedGame.timeline;
-                    game.riskSnapshot = updatedGame.riskSnapshot;
+                try {
+                    const updatedGame = JSON.parse(message);
+                    if (isValidGameState(updatedGame)) {
+                        if (updatedGame.stateVersion > stateVersion) {
+                            game = updatedGame;
+                            stateVersion = updatedGame.stateVersion;
+                        } else {
+                            console.warn(`⚠️ [${INSTANCE_ID}] Rejected stale/duplicate game state broadcast (Incoming stateVersion: ${updatedGame.stateVersion}, Current stateVersion: ${stateVersion}).`);
+                        }
+                    } else {
+                        console.warn(`⚠️ [${INSTANCE_ID}] Rejected malformed/invalid game state broadcast from Redis.`);
+                    }
+                } catch (parseErr) {
+                    console.error(`❌ [${INSTANCE_ID}] Failed to parse game state update from Redis:`, parseErr.message);
                 }
             }
         });
-        setInterval(electLeader, 2000);
-        await electLeader();
-    } catch (e) {
-        console.error("❌ Redis Initialization Failed. Full Details:");
-        console.error(e);
+        isSubscribed = true;
+        console.log(`✅ [STARTUP] Redis subscription established.`);
+    } catch (subErr) {
+        isSubscribed = false;
+        console.error(`❌ [${INSTANCE_ID}] Failed to establish Redis subscription:`, subErr.message);
     }
 }
-initRedis();
+
+stateSubClient.on('reconnect', async () => {
+    isSubscribed = false;
+    await setupStateSubscription();
+    if (!isMaster) {
+        try {
+            const activeRound = await ActiveRound.findOne({ activeSlot: "active" });
+            if (activeRound && isValidGameState(activeRound) && activeRound.stateVersion > stateVersion) {
+                hydrateGameState(activeRound);
+                console.log(`🔄 [${INSTANCE_ID}] Replica recovered authoritative state from MongoDB after Redis reconnect: ${activeRound.roundId} (v${activeRound.stateVersion})`);
+            }
+        } catch (dbSyncErr) {
+            console.error(`❌ [${INSTANCE_ID}] Replica MongoDB state recovery on reconnect error:`, dbSyncErr.message);
+        }
+    }
+});
+
+async function initRedis() {
+    try {
+        console.log(`[STARTUP] Connecting Redis clients to ${REDIS_URL}...`);
+        await pubClient.connect();
+        await subClient.connect();
+        await stateSubClient.connect();
+        await invalidationSub.connect();
+        console.log(`✅ [STARTUP] Redis Connected.`);
+
+        console.log(`[STARTUP] Subscribing to 'pool_invalidation_channel'...`);
+        await invalidationSub.subscribe('pool_invalidation_channel', (message) => {
+            try {
+                const data = JSON.parse(message);
+                if (data.type === 'pool' && data.roundId) {
+                    poolGenerations[data.roundId] = (poolGenerations[data.roundId] || 0) + 1;
+                    delete poolCache[data.roundId];
+                } else if (data.type === 'history') {
+                    historyGeneration++;
+                    historicalRoundCache = { data: null, timestamp: 0, generation: historyGeneration };
+                } else if (data.type === 'profile' && data.userId) {
+                    userProfileGenerations[data.userId] = (userProfileGenerations[data.userId] || 0) + 1;
+                    delete userProfileCache[data.userId];
+                }
+            } catch (e) {}
+        });
+
+        console.log(`[STARTUP] Subscribing to 'game_state_updates'...`);
+        await setupStateSubscription();
+
+        if (!global.electionTimerSet) {
+            setInterval(() => {
+                electLeader().catch(err => {
+                    console.warn(`⚠️ [${INSTANCE_ID}] Background election tick caught error:`, err.message);
+                });
+            }, 2000);
+            global.electionTimerSet = true;
+        }
+
+        console.log(`[STARTUP] Running initial leader election / round synchronization...`);
+        await electLeader(true);
+        console.log(`✅ [STARTUP] Leader election / round synchronization completed.`);
+    } catch (e) {
+        console.error("❌ [STARTUP FATAL] Redis Initialization Failed. Full Details:", e.stack || e.message || e);
+        throw e;
+    }
+}
+// Removed initRedis() call here
 
 // =======================
 // FIREBASE ADMIN SETUP
@@ -111,15 +513,20 @@ let firebaseConfigured = false;
 try {
     const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT
         ? JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)
-        : require("./serviceAccountKey.json");
+        : (fs.existsSync(path.join(__dirname, 'serviceAccountKey.json')) ? require("./serviceAccountKey.json") : null);
     if (admin.apps.length === 0) {
-        admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+        if (serviceAccount) {
+            admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+        } else {
+            admin.initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID || "colorpool-972cf" });
+        }
     }
     firebaseConfigured = true;
 } catch (error) { console.error("❌ Firebase Init Error:", error.message); }
 
 const app = express();
 const server = http.createServer(app);
+server.maxConnections = 25000;
 app.set('trust proxy', 1);
 
 const io = new Server(server, {
@@ -269,7 +676,7 @@ io.on("connection", async (socket) => {
 adminIo.on("connection", async (socket) => {
     const response = await getGameResponse();
     const analytics = await getAdminAnalytics();
-    socket.emit("admin_game_update", { ...response, ...analytics, forcedWinner: game.forcedWinner });
+    socket.emit("admin_game_update", { ...response, ...analytics, forcedWinner: game ? game.forcedWinner : null });
     emitSupportStats();
 });
 
@@ -368,7 +775,23 @@ adminSupportIo.on("connection", async (socket) => {
 // =======================
 // MIDDLEWARE
 // =======================
-app.use(cors());
+app.set('trust proxy', 1);
+
+const allowedOrigins = process.env.CORS_ORIGINS
+    ? process.env.CORS_ORIGINS.split(',').map(o => o.trim())
+    : ['http://localhost:3000', 'http://localhost:3001', 'http://localhost:3002'];
+
+app.use(cors({
+    origin: (origin, callback) => {
+        if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+            callback(null, true);
+        } else {
+            callback(new Error('Not allowed by CORS'));
+        }
+    },
+    credentials: true
+}));
+
 app.use(express.json());
 
 // Inject io and stats helper into request
@@ -382,17 +805,56 @@ async function verifyToken(req, res, next) {
     try {
         const authHeader = req.headers.authorization;
         if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ success: false, error: 'Unauthorized' });
-        const decodedToken = await admin.auth().verifyIdToken(authHeader.split('Bearer ')[1]);
+        const token = authHeader.split('Bearer ')[1];
+
+        if (process.env.NODE_ENV === 'test' && process.env.ALLOW_TEST_HOOKS === 'true') {
+            if (token === process.env.TEST_TOKEN_1) {
+                req.user = { uid: process.env.TEST_UID_1, email: "test1@example.com" };
+                return next();
+            }
+            if (token === process.env.TEST_TOKEN_2) {
+                req.user = { uid: process.env.TEST_UID_2, email: "test2@example.com" };
+                return next();
+            }
+            if (token && token.startsWith('SYNTH_TOKEN_')) {
+                const uid = token.replace('SYNTH_TOKEN_', '');
+                req.user = { uid, email: `${uid.toLowerCase()}@colorpool.com` };
+                return next();
+            }
+        }
+
+        const decodedToken = await admin.auth().verifyIdToken(token);
         req.user = decodedToken;
         next();
-    } catch (error) { return res.status(401).json({ success: false, error: 'Invalid session' }); }
+    } catch (error) {
+        console.error("[AUTH VERIFY ERROR]", {
+            code: error.code,
+            message: error.message
+        });
+        return res.status(401).json({ success: false, error: 'Invalid session' });
+    }
 }
 
 async function verifyAdmin(req, res, next) {
     try {
         const authHeader = req.headers.authorization;
         if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ success: false, error: 'Unauthorized' });
-        const decodedToken = await admin.auth().verifyIdToken(authHeader.split('Bearer ')[1]);
+        const token = authHeader.split('Bearer ')[1];
+
+        if (process.env.NODE_ENV === 'test' && process.env.ALLOW_TEST_HOOKS === 'true') {
+            let uid = null;
+            if (token === process.env.TEST_TOKEN_1) uid = process.env.TEST_UID_1;
+            else if (token === process.env.TEST_TOKEN_2) uid = process.env.TEST_UID_2;
+            if (uid) {
+                const user = await User.findOne({ userId: uid });
+                if (user && user.isAdmin) {
+                    req.user = { uid, email: user.email || "admin@example.com" };
+                    return next();
+                }
+            }
+        }
+
+        const decodedToken = await admin.auth().verifyIdToken(token);
         const user = await User.findOne({ userId: decodedToken.uid });
         if (!user || !user.isAdmin) return res.status(403).json({ success: false, error: 'Forbidden' });
         req.user = decodedToken;
@@ -408,41 +870,202 @@ const ROUND_TIME = 30;
 const LOCK_AT = 10;
 const RESULT_AT = 5;
 
-let game = {
-    roundId: `R-${Date.now()}`,
-    time: ROUND_TIME,
-    status: "betting",
-    bettingLocked: false,
-    winner: null,
-    serverSeed: null,
-    serverSeedHash: null,
-    clientSeed: `CLIENT_${Date.now()}`,
-    forcedWinner: null,
-    forcedBy: null,
-    forcedAt: null,
-    forcedReason: null,
-    isForced: false,
-    timeline: { startedAt: new Date(), lockedAt: null, resultAt: null, completedAt: null },
-    riskSnapshot: null
-};
+let stateVersion = 0;
+let game = null;
+
+function hydrateGameState(activeRound) {
+    const preserveTimeline = game ? game.timeline : { startedAt: new Date(activeRound.startedAtMs), lockedAt: null, resultAt: null, completedAt: null };
+    const preserveRisk = game ? game.riskSnapshot : null;
+    game = {
+        roundId: activeRound.roundId,
+        startedAtMs: activeRound.startedAtMs,
+        lockAtMs: activeRound.lockAtMs,
+        resultAtMs: activeRound.resultAtMs,
+        endsAtMs: activeRound.endsAtMs,
+        stateVersion: activeRound.stateVersion,
+        time: Math.max(0, Math.ceil((activeRound.endsAtMs - Date.now()) / 1000)),
+        status: activeRound.status,
+        bettingLocked: activeRound.status !== "betting",
+        winner: activeRound.winner || null,
+        serverSeed: activeRound.serverSeed || null,
+        serverSeedHash: activeRound.serverSeedHash || null,
+        clientSeed: activeRound.clientSeed,
+        forcedWinner: game ? game.forcedWinner : null,
+        forcedBy: game ? game.forcedBy : null,
+        forcedAt: game ? game.forcedAt : null,
+        forcedReason: game ? game.forcedReason : null,
+        isForced: game ? game.isForced : false,
+        timeline: preserveTimeline,
+        riskSnapshot: preserveRisk,
+        hashEmitted: (game && game.roundId === activeRound.roundId) ? game.hashEmitted : false
+    };
+    stateVersion = activeRound.stateVersion;
+}
+
+async function recoverOrInitializeActiveRound() {
+    const session = await mongoose.startSession();
+    let capturedRound = null;
+    let isNew = false;
+    try {
+        await session.withTransaction(async () => {
+            await verifyMasterControlWrite(session);
+
+            let activeRound = await ActiveRound.findOne({ activeSlot: "active" }).session(session);
+
+            if (activeRound) {
+                capturedRound = activeRound;
+            } else {
+                const startedAtMs = Date.now();
+                const newVersion = Math.max(stateVersion + 1, 1);
+                const sSeed = crypto.randomBytes(32).toString('hex');
+                const sSeedHash = crypto.createHash('sha256').update(sSeed).digest('hex');
+
+                const newRoundData = {
+                    roundId: `R-${startedAtMs}`,
+                    activeSlot: "active",
+                    status: "betting",
+                    startedAtMs,
+                    lockAtMs: startedAtMs + 20000,
+                    resultAtMs: startedAtMs + 25000,
+                    endsAtMs: startedAtMs + 30000,
+                    lockAtDate: new Date(startedAtMs + 20000),
+                    fencingEpoch: myFencingEpoch,
+                    stateVersion: newVersion,
+                    clientSeed: `CLIENT_${startedAtMs}`,
+                    serverSeed: sSeed,
+                    serverSeedHash: sSeedHash
+                };
+
+                const created = await ActiveRound.create([newRoundData], { session });
+                capturedRound = created[0];
+                isNew = true;
+            }
+        });
+
+        // POST-COMMIT STATE UPDATE
+        if (capturedRound) {
+            hydrateGameState(capturedRound);
+            await broadcastInvalidation('pool', game.roundId);
+            await broadcastInvalidation('history');
+            if (isNew) {
+                console.log(`🆕 Initialized ActiveRound: ${game.roundId}`);
+            } else {
+                console.log(`🔄 Recovered ActiveRound: ${game.roundId} (Status: ${game.status})`);
+            }
+            io.emit("round_started", {
+                roundId: game.roundId,
+                startedAtMs: game.startedAtMs,
+                lockAtMs: game.lockAtMs,
+                resultAtMs: game.resultAtMs,
+                endsAtMs: game.endsAtMs,
+                stateVersion: game.stateVersion,
+                time: game.time,
+                status: game.status,
+                bettingLocked: game.bettingLocked,
+                pools: { green: 0, purple: 0, blue: 0 },
+                playersOnline: io.sockets.sockets.size
+            });
+        }
+    } catch (e) {
+        console.error("❌ Recovery Error:", e.message);
+        isMaster = false;
+        throw e;
+    } finally {
+        session.endSession();
+    }
+}
 
 async function getRedisPools(roundId) {
-    const data = await pubClient.hGetAll(`pools:${roundId}`);
-    return {
-        green: (parseInt(data.green || 0) / 100),
-        purple: (parseInt(data.purple || 0) / 100),
-        blue: (parseInt(data.blue || 0) / 100)
+    const readStartTimestamp = Date.now();
+    const cacheExpiresAt = readStartTimestamp + ROUND_CACHE_TTL;
+    const genBefore = poolGenerations[roundId] || 0;
+
+    if (poolCache[roundId] && poolCache[roundId].generation === genBefore) {
+        if (Date.now() < poolCache[roundId].cacheExpiresAt) {
+            return poolCache[roundId].pools;
+        }
+    }
+
+    const agg = await Bet.aggregate([
+        { $match: { roundId } },
+        { $group: { _id: { $toLower: "$color" }, total: { $sum: "$amount" } } }
+    ]).read('primary');
+
+    const queryCompletionTimestamp = Date.now();
+    const genAfter = poolGenerations[roundId] || 0;
+
+    const poolsKobo = { green: 0, purple: 0, blue: 0 };
+    for (const item of agg) {
+        if (item._id && poolsKobo[item._id] !== undefined) {
+            poolsKobo[item._id] = item.total;
+        }
+    }
+
+    const pools = {
+        green: poolsKobo.green / 100,
+        purple: poolsKobo.purple / 100,
+        blue: poolsKobo.blue / 100
     };
+
+    if (genBefore === genAfter && queryCompletionTimestamp - readStartTimestamp <= ROUND_CACHE_TTL) {
+        poolCache[roundId] = {
+            pools,
+            timestamp: readStartTimestamp,
+            cacheExpiresAt,
+            generation: genAfter
+        };
+    }
+
+    return pools;
+}
+
+async function getCachedHistoricalRounds() {
+    const readStartTimestamp = Date.now();
+    const cacheExpiresAt = readStartTimestamp + ROUND_CACHE_TTL;
+    const genBefore = historyGeneration;
+
+    if (historicalRoundCache.data && historicalRoundCache.generation === genBefore) {
+        if (Date.now() < historicalRoundCache.timestamp + ROUND_CACHE_TTL) {
+            return historicalRoundCache.data;
+        }
+    }
+
+    const rounds = await Round.find({ status: "completed" }).sort({ createdAt: -1 }).limit(20).read('primary');
+    const queryCompletionTimestamp = Date.now();
+    const genAfter = historyGeneration;
+
+    if (genBefore === genAfter && queryCompletionTimestamp - readStartTimestamp <= ROUND_CACHE_TTL) {
+        historicalRoundCache = {
+            data: rounds,
+            timestamp: readStartTimestamp,
+            cacheExpiresAt,
+            generation: genAfter
+        };
+    }
+
+    return rounds;
 }
 
 async function getGameResponse() {
+    if (!game) return { serverTimeMs: Date.now(), pools: { green: 0, purple: 0, blue: 0 }, playersOnline: io.sockets.sockets.size };
     const pools = await getRedisPools(game.roundId);
     const playersOnline = io.sockets.sockets.size;
-    const { serverSeed, forcedWinner, forcedBy, ...sanitized } = game;
-    return { ...sanitized, pools, playersOnline };
+    const { forcedWinner, forcedBy, hashEmitted, ...sanitized } = game;
+
+    if (game.status === "betting" || game.status === "locked") {
+        delete sanitized.serverSeed;
+    }
+
+    return {
+        ...sanitized,
+        serverTimeMs: Date.now(),
+        pools,
+        playersOnline
+    };
 }
 
 async function getAdminAnalytics() {
+    if (!game) return { pools: { green: 0, purple: 0, blue: 0 }, liabilities: { green: 0, purple: 0, blue: 0 }, exposure: { green: 0, purple: 0, blue: 0 }, totalPoolKobo: 0 };
     const pools = await getRedisPools(game.roundId);
     const greenKobo = Math.floor(pools.green * 100);
     const purpleKobo = Math.floor(pools.purple * 100);
@@ -468,31 +1091,50 @@ async function finalizeRound() {
     const roundId = game.roundId;
     const winner = game.winner;
     const session = await mongoose.startSession();
+    const settledEvents = [];
     try {
         await session.withTransaction(async () => {
-            if (await Round.findOne({ roundId }).session(session)) return;
-            const pools = await getRedisPools(roundId);
+            settledEvents.length = 0;
+            await verifyMasterControlWrite(session);
+            const activeRound = await ActiveRound.findOne({ activeSlot: "active", roundId }).session(session);
+            if (!activeRound) return; // Already finalized
 
-            let totalBetsKobo = Math.floor((pools.green + pools.purple + pools.blue) * 100);
-            let totalPayoutKobo = 0;
+            await ActiveRound.updateOne({ _id: activeRound._id }, { $unset: { activeSlot: 1 }, $set: { status: "completed", fencingEpoch: myFencingEpoch } }).session(session);
+
+            if (await Round.findOne({ roundId }).session(session)) return;
 
             const colorStats = {
                 green: { players: 0, amount: 0 },
                 purple: { players: 0, amount: 0 },
                 blue: { players: 0, amount: 0 }
             };
+            let totalBetsKobo = 0;
+            let totalPayoutKobo = 0;
+
             const winningPlayers = [];
             const losingPlayers = [];
             // Settlement events are emitted only after the Mongo transaction
             // commits, so the client never sees WON/LOST before the database
             // has actually stored the result.
-            const settledEvents = [];
 
-            const bets = await Bet.find({ roundId, settled: false }).session(session);
+            const bets = await Bet.find({ roundId }).session(session);
             for (const bet of bets) {
                 const color = bet.color.toLowerCase();
-                colorStats[color].players += 1;
-                colorStats[color].amount += bet.amount;
+                if (colorStats[color]) {
+                    colorStats[color].players += 1;
+                    colorStats[color].amount += bet.amount;
+                }
+                totalBetsKobo += bet.amount;
+
+                if (bet.settled) {
+                    if (bet.result === 'WON') {
+                        totalPayoutKobo += bet.payout;
+                        winningPlayers.push({ username: bet.username, userId: bet.userId, betAmount: bet.amount, winningAmount: bet.payout });
+                    } else {
+                        losingPlayers.push({ username: bet.username, userId: bet.userId, color: bet.color, betAmount: bet.amount });
+                    }
+                    continue;
+                }
 
                 const isWinner = color === winner.toLowerCase();
                 const payoutKobo = isWinner ? bet.amount * multipliers[winner] : 0;
@@ -515,7 +1157,7 @@ async function finalizeRound() {
                         roundId,
                         winningColor: winner,
                         userColor: bet.color,
-                        balanceAfter: user.balance
+                        balanceAfter: user ? user.balance : 0
                     }], { session });
                     winningPlayers.push({ username: bet.username, userId: bet.userId, betAmount: bet.amount, winningAmount: payoutKobo });
 
@@ -618,9 +1260,9 @@ async function finalizeRound() {
                 ...game,
                 winningColor: winner,
                 totalPool: totalBetsKobo,
-                greenPool: Math.floor(pools.green * 100),
-                purplePool: Math.floor(pools.purple * 100),
-                bluePool: Math.floor(pools.blue * 100),
+                greenPool: colorStats.green.amount,
+                purplePool: colorStats.purple.amount,
+                bluePool: colorStats.blue.amount,
                 totalBets: totalBetsKobo,
                 totalPayout: totalPayoutKobo,
                 houseProfit: houseProfitKobo,
@@ -632,9 +1274,16 @@ async function finalizeRound() {
                 losingPlayers,
                 timeline: game.timeline,
                 riskSnapshot: game.riskSnapshot,
+                settlementMasterId: INSTANCE_ID,
+                settlementEpoch: myFencingEpoch,
+                settledAt: new Date(),
+                runId: process.env.TEST_RUN_ID || (game ? game.roundId : null),
                 timestamp: new Date()
             }], { session });
         });
+        await broadcastInvalidation('pool', roundId);
+        await broadcastInvalidation('history');
+
         // The database transaction is committed at this point. Now deliver
         // the settlement to clients in a deterministic order.
         for (const event of settledEvents) {
@@ -658,70 +1307,155 @@ async function finalizeRound() {
     } catch (e) { console.error("❌ Finalize Error:", e.message); } finally { session.endSession(); }
 }
 
-function startGameLoop() {
-    setInterval(async () => {
-        if (!isMaster) return;
-        if (!game.serverSeed) {
-            game.serverSeed = crypto.randomBytes(32).toString('hex');
-            game.serverSeedHash = crypto.createHash('sha256').update(game.serverSeed).digest('hex');
-        }
-        game.time--;
-        if (game.time === ROUND_TIME - 1) io.emit("round_hash", { hash: game.serverSeedHash });
-        if (game.time === LOCK_AT) {
-            game.bettingLocked = true;
-            game.status = "locked";
-            game.timeline.lockedAt = new Date();
+    function startGameLoop() {
+        setInterval(async () => {
+            if (!isMaster || !game) return;
 
-            const analytics = await getAdminAnalytics();
-            game.riskSnapshot = {
-                green: analytics.exposure.green,
-                purple: analytics.exposure.purple,
-                blue: analytics.exposure.blue
-            };
+            const now = Date.now();
+            game.time = Math.max(0, Math.ceil((game.endsAtMs - now) / 1000));
 
-            if (game.forcedWinner) {
-                game.winner = game.forcedWinner;
-                game.isForced = true;
-                // game.forcedAt, forcedBy, forcedReason already set at trigger
-                game.forcedWinner = null;
-            } else {
-                const combined = `${game.serverSeed}:${game.clientSeed}:${game.roundId}`;
-                const hash = crypto.createHash('sha256').update(combined).digest('hex');
-                const num = parseInt(hash.substring(0, 8), 16) / 0xffffffff;
-                game.winner = num < 0.485 ? "green" : (num < 0.808 ? "purple" : "blue");
-                game.isForced = false;
-                game.forcedBy = null;
+            if (!game.hashEmitted && game.serverSeedHash) {
+                game.hashEmitted = true;
+                io.emit("round_hash", { hash: game.serverSeedHash });
             }
-        }
-        if (game.time === RESULT_AT) {
-            game.status = "result";
-            game.timeline.resultAt = new Date();
-            io.emit("round_result", { winner: game.winner });
-            finalizeRound();
-        }
-        if (game.time <= 0) {
-            game = {
-                roundId: `R-${Date.now()}`,
-                time: ROUND_TIME, status: "betting", bettingLocked: false,
-                winner: null, serverSeed: null, serverSeedHash: null,
-                clientSeed: `CLIENT_${Date.now()}`,
-                forcedWinner: null, forcedBy: null, forcedAt: null, forcedReason: null, isForced: false,
-                timeline: { startedAt: new Date(), lockedAt: null, resultAt: null, completedAt: null },
-                riskSnapshot: null
-            };
 
-            // Explicit boundary event: the client clears the previous round's
-            // pool immediately, then subsequent new_bet events build this
-            // fresh round's live pool.
-            io.emit("round_started", {
-                roundId: game.roundId,
-                time: game.time,
-                status: game.status,
-                bettingLocked: false,
-                pools: { green: 0, purple: 0, blue: 0 },
-                playersOnline: io.sockets.sockets.size
-            });
-        }
+            if (now >= game.lockAtMs && game.status === "betting") {
+                const session = await mongoose.startSession();
+                let updatedActiveRound = null;
+                let postCommitRiskSnapshot = null;
+                try {
+                    const analytics = await getAdminAnalytics();
+                    postCommitRiskSnapshot = {
+                        green: analytics.exposure.green,
+                        purple: analytics.exposure.purple,
+                        blue: analytics.exposure.blue
+                    };
+
+                    await session.withTransaction(async () => {
+                        await verifyMasterControlWrite(session);
+                        const activeRound = await ActiveRound.findOne({ activeSlot: "active" }).session(session);
+                        if (!activeRound || activeRound.status !== "betting") throw new Error("Invalid state");
+
+                        activeRound.status = "locked";
+                        activeRound.stateVersion++;
+                        activeRound.fencingEpoch = myFencingEpoch;
+
+                        if (game.forcedWinner) {
+                            activeRound.winner = game.forcedWinner;
+                        } else {
+                            const combined = `${activeRound.serverSeed}:${activeRound.clientSeed}:${activeRound.roundId}`;
+                            const hash = crypto.createHash('sha256').update(combined).digest('hex');
+                            const num = parseInt(hash.substring(0, 8), 16) / 0xffffffff;
+                            activeRound.winner = num < 0.485 ? "green" : (num < 0.808 ? "purple" : "blue");
+                        }
+
+                        await activeRound.save({ session });
+                        updatedActiveRound = activeRound;
+                    });
+
+                    if (updatedActiveRound) {
+                        hydrateGameState(updatedActiveRound);
+                        game.timeline.lockedAt = new Date(updatedActiveRound.lockAtMs);
+                        game.isForced = !!game.forcedWinner;
+                        game.forcedWinner = null;
+                        game.forcedBy = null;
+                        game.riskSnapshot = postCommitRiskSnapshot;
+                    }
+                } catch (e) {
+                    console.error("Lock transition error:", e.message);
+                } finally {
+                    session.endSession();
+                }
+            }
+
+            if (now >= game.resultAtMs && game.status === "locked") {
+                const session = await mongoose.startSession();
+                let updatedActiveRound = null;
+                try {
+                    await session.withTransaction(async () => {
+                        await verifyMasterControlWrite(session);
+                        const activeRound = await ActiveRound.findOne({ activeSlot: "active" }).session(session);
+                        if (!activeRound || activeRound.status !== "locked") throw new Error("Invalid state");
+
+                        activeRound.status = "result";
+                        activeRound.stateVersion++;
+                        activeRound.fencingEpoch = myFencingEpoch;
+                        await activeRound.save({ session });
+                        updatedActiveRound = activeRound;
+                    });
+
+                    if (updatedActiveRound) {
+                        hydrateGameState(updatedActiveRound);
+                        game.timeline.resultAt = new Date(updatedActiveRound.resultAtMs);
+                        io.emit("round_result", { winner: game.winner });
+                        finalizeRound();
+                    }
+                } catch (e) {
+                    console.error("Result transition error:", e.message);
+                } finally {
+                    session.endSession();
+                }
+            }
+
+            if (now >= game.endsAtMs) {
+                const session = await mongoose.startSession();
+                let createdRound = null;
+                try {
+                    await session.withTransaction(async () => {
+                        await verifyMasterControlWrite(session);
+                        const existingActive = await ActiveRound.findOne({ activeSlot: "active" }).session(session);
+                        if (existingActive) {
+                            await ActiveRound.updateOne({ _id: existingActive._id }, { $unset: { activeSlot: 1 }, $set: { status: "completed", fencingEpoch: myFencingEpoch } }).session(session);
+                        }
+
+                        const startedAtMs = Date.now();
+                        const newVersion = Math.max(stateVersion + 1, (game ? game.stateVersion : 0) + 1);
+                        const sSeed = crypto.randomBytes(32).toString('hex');
+                        const sSeedHash = crypto.createHash('sha256').update(sSeed).digest('hex');
+
+                        const newRoundData = {
+                            roundId: `R-${startedAtMs}`,
+                            activeSlot: "active",
+                            status: "betting",
+                            startedAtMs,
+                            lockAtMs: startedAtMs + 20000,
+                            resultAtMs: startedAtMs + 25000,
+                            endsAtMs: startedAtMs + 30000,
+                            lockAtDate: new Date(startedAtMs + 20000),
+                            fencingEpoch: myFencingEpoch,
+                            stateVersion: newVersion,
+                            clientSeed: `CLIENT_${startedAtMs}`,
+                            serverSeed: sSeed,
+                            serverSeedHash: sSeedHash
+                        };
+
+                        const created = await ActiveRound.create([newRoundData], { session });
+                        createdRound = created[0];
+                    });
+
+                    if (createdRound) {
+                        hydrateGameState(createdRound);
+                        io.emit("round_started", {
+                            roundId: game.roundId,
+                            startedAtMs: game.startedAtMs,
+                            lockAtMs: game.lockAtMs,
+                            resultAtMs: game.resultAtMs,
+                            endsAtMs: game.endsAtMs,
+                            stateVersion: game.stateVersion,
+                            time: game.time,
+                            status: game.status,
+                            bettingLocked: false,
+                            pools: { green: 0, purple: 0, blue: 0 },
+                            playersOnline: io.sockets.sockets.size
+                        });
+                    }
+                } catch (e) {
+                    console.error("New round creation error:", e.message);
+                } finally {
+                    session.endSession();
+                }
+            }
+
         await pubClient.publish('game_state_updates', JSON.stringify(game));
         const response = await getGameResponse();
         io.emit("game_update", response);
@@ -772,37 +1506,116 @@ app.use('/referral', require('./routes/referrals'));
 app.use('/bonuses', require('./routes/bonuses'));
 app.use('/campaigns', require('./routes/campaigns'));
 
-app.get('/game-state', verifyToken, async (req, res) => {
-    try {
-        let user = await User.findOne({ userId: req.user.uid });
-        const isNewUser = !user;
 
-        if (isNewUser) {
+
+if (process.env.NODE_ENV === 'test' && process.env.ALLOW_TEST_HOOKS === 'true') {
+    app.post('/test/redis-outage', async (req, res) => {
+        const { action } = req.body;
+        if (action === 'disconnect') {
+            try { await pubClient.disconnect(); } catch (e) {}
+            return res.json({ success: true, message: "Redis disconnected for test" });
+        } else if (action === 'connect') {
+            try { await pubClient.connect(); } catch (e) {}
+            return res.json({ success: true, message: "Redis reconnected for test" });
+        }
+        res.status(400).json({ success: false });
+    });
+
+    app.post('/test/set-readiness', (req, res) => {
+        const { sReady, gReady, fReady, serverReady: sr, gameReady: gr, financialReady: fr } = req.body;
+        if (sr !== undefined) serverReady = sr;
+        if (sReady !== undefined) serverReady = sReady;
+        if (gr !== undefined) gameReady = gr;
+        if (gReady !== undefined) gameReady = gReady;
+        if (fr !== undefined) financialReady = fr;
+        if (fReady !== undefined) financialReady = fReady;
+        res.json({ success: true, serverReady, gameReady, financialReady });
+    });
+
+    app.post('/test/simulate-outage', async (req, res) => {
+        const { type } = req.body;
+        if (type === 'mongo') {
+            serverReady = false;
+            gameReady = false;
+            financialReady = false;
+        } else if (type === 'redis') {
+            gameReady = false;
+        } else if (type === 'master_lease_loss') {
+            isMaster = false;
+            gameReady = false;
+            financialReady = false;
+            try {
+                await MasterControl.deleteOne({ key: "active_master" });
+            } catch (e) {}
+        }
+        res.json({ success: true, serverReady, gameReady, financialReady });
+    });
+
+    app.post('/test/set-game-state', (req, res) => {
+        const newState = req.body;
+        if (newState) {
+            game = { ...(game || {}), ...newState };
+            if (newState.roundId) {
+                ActiveRound.updateOne({ activeSlot: "active" }, { $set: { roundId: newState.roundId, status: newState.status || 'betting' } }, { upsert: true }).catch(() => {});
+            }
+        }
+        res.json({ success: true, game });
+    });
+}
+
+app.get('/health', (req, res) => {
+    res.json({ success: true, serverReady: serverReady });
+});
+
+app.get('/ready', (req, res) => {
+    const allReady = serverReady && gameReady && financialReady;
+    const status = allReady ? 200 : 503;
+    if (!allReady) {
+        res.set('Retry-After', '2');
+    }
+    res.status(status).json({
+        success: allReady,
+        serverReady: serverReady,
+        gameReady: gameReady,
+        financialReady: financialReady
+    });
+});
+
+app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
+    try {
+        const userId = req.user.uid;
+        const requestedVersion = parseInt(req.query.lastStateVersion || req.headers['x-state-version'], 10);
+
+        if (game && requestedVersion && game.stateVersion === requestedVersion && req.query.skipUser === 'true') {
+            return res.json({ success: true, notModified: true, stateVersion: game.stateVersion, serverTimeMs: Date.now() });
+        }
+
+        // Attempt single authoritative projection query first (covers 99.9% of polling requests with zero extra queries)
+        let liveUserDoc = await User.findOne({ userId }).select('balance lastBonusClaimTime').lean().read('primary');
+
+        if (!liveUserDoc) {
+            // First-time user initialization path (atomic upsert + referral + welcome bonus)
             const referralCode = await generateReferralCode();
             let referredBy = null;
 
-            // Handle referral from query or body if provided during initialization
-            const refCode = req.query.ref || req.body.ref;
+            const refCode = req.query.ref || (req.body && req.body.ref);
             if (refCode) {
-                const referrer = await User.findOne({ referralCode: refCode.toUpperCase() });
-                if (referrer && referrer.userId !== req.user.uid) {
+                const referrer = await User.findOne({ referralCode: refCode.toUpperCase() }).select('userId').lean();
+                if (referrer && referrer.userId !== userId) {
                     referredBy = referrer.userId;
 
-                    // Update Referrer
                     await User.findOneAndUpdate(
                         { userId: referrer.userId },
                         { $inc: { totalReferrals: 1, pendingReferrals: 1 } }
                     );
 
-                    // Create Referral History
                     await ReferralHistory.create({
                         referrerId: referrer.userId,
-                        referredUserId: req.user.uid,
+                        referredUserId: userId,
                         referredUsername: req.user.email?.split('@')[0] || 'User',
                         status: 'REGISTERED'
                     });
 
-                    // Notify Referrer
                     createNotification(io, {
                         uid: referrer.userId,
                         title: 'New Referral Joined 👥',
@@ -811,54 +1624,78 @@ app.get('/game-state', verifyToken, async (req, res) => {
                         priority: 'normal',
                         category: 'social',
                         icon: 'person_add',
-                        idempotencyKey: `ref_join_${req.user.uid}`
+                        idempotencyKey: `ref_join_${userId}`
                     });
                 }
             }
 
-            user = new User({
-                userId: req.user.uid,
-                email: req.user.email || "user@example.com",
-                referralCode,
-                referredBy,
-                balance: 0,
-                stats: { totalBets: 0, totalWins: 0 }
-            });
-            await user.save();
+            const newUserDoc = await User.findOneAndUpdate(
+                { userId },
+                {
+                    $setOnInsert: {
+                        userId,
+                        email: req.user.email || "user@example.com",
+                        referralCode,
+                        referredBy,
+                        balance: 0,
+                        stats: { totalBets: 0, totalWins: 0 }
+                    }
+                },
+                { upsert: true, new: true, rawResult: true }
+            );
 
-            // Phase 5: Award Welcome Bonus for new users
-            await awardBonus(io, req.user.uid, 'WELCOME_BONUS');
-        } else {
-            user.lastLogin = new Date();
-            await user.save();
+            if (newUserDoc.lastErrorObject && newUserDoc.lastErrorObject.updatedExisting === false) {
+                await awardBonus(io, userId, 'WELCOME_BONUS');
+                await invalidateUserProfile(userId);
+            }
+
+            liveUserDoc = await User.findOne({ userId }).select('balance lastBonusClaimTime').lean().read('primary');
         }
 
-        const history = await Round.find().sort({ createdAt: -1 }).limit(20);
+        const profileMeta = await getUserProfileMetadata(userId);
+        const currentBalance = liveUserDoc ? liveUserDoc.balance : 0;
+        const canClaimBonus = !liveUserDoc || !liveUserDoc.lastBonusClaimTime || (new Date() - new Date(liveUserDoc.lastBonusClaimTime) > 86400000);
+
+        const history = await getCachedHistoricalRounds();
         const response = await getGameResponse();
-        res.json({ success: true, data: { ...response, balance: user.balance / 100, colorHistory: history.map(r => r.winner), playStreak: user.playStreak, canClaimBonus: !user.lastBonusClaimTime || (new Date() - user.lastBonusClaimTime > 86400000) } });
+        res.json({ success: true, data: { ...response, balance: currentBalance / 100, colorHistory: history.map(r => r.winner), playStreak: profileMeta.playStreak, canClaimBonus } });
     } catch (e) {
         console.error("Game-state error:", e);
         res.status(500).json({ success: false });
     }
 });
 
-app.post('/bet', verifyToken, validate(schemas.bet), async (req, res) => {
+app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, verifyToken, validate(schemas.bet), async (req, res) => {
     const { color, amount, idempotencyKey } = req.body;
     const kobo = Math.floor(amount * 100);
-    if (game.status !== "betting" || game.bettingLocked) return res.status(400).json({ success: false, error: "Locked" });
+
+    let targetRoundId = game ? game.roundId : null;
+    if (!targetRoundId) {
+        const activeDbRound = await ActiveRound.findOne({ activeSlot: "active", status: "betting" });
+        if (activeDbRound) targetRoundId = activeDbRound.roundId;
+    }
+    if (!targetRoundId) return res.status(400).json({ success: false, error: "Game not ready" });
 
     // Pre-check idempotency before starting transaction
     if (idempotencyKey) {
-        const existingTx = await Transaction.findOne({ userId: req.user.uid, idempotencyKey });
+        const existingTx = await Transaction.findOne({ userId: req.user.uid, idempotencyKey, type: 'bet' });
         if (existingTx) {
+            if (existingTx.amount !== -kobo || existingTx.userColor !== color) {
+                return res.status(409).json({ success: false, error: "Idempotency conflict: transaction parameters do not match original request" });
+            }
             const user = await User.findOne({ userId: req.user.uid });
             return res.json({ success: true, data: { balance: (user?.balance || 0) / 100 }, replayed: true });
         }
     }
 
+    // Fast in-memory check to reject obviously late bets
+    if (game && (game.status !== "betting" || game.bettingLocked || Date.now() >= game.lockAtMs)) {
+        return res.status(400).json({ success: false, error: "Locked" });
+    }
+
     const session = await mongoose.startSession();
     try {
-        let bal = 0; let betObj = null;
+        let bal = 0; let betObj = null; let actualRoundId = targetRoundId;
         await session.withTransaction(async () => {
             // Secondary check within transaction scope for concurrent requests
             if (idempotencyKey) {
@@ -866,9 +1703,22 @@ app.post('/bet', verifyToken, validate(schemas.bet), async (req, res) => {
                 if (existingInTx) {
                     const u = await User.findOne({ userId: req.user.uid }).session(session);
                     bal = u.balance;
+                    actualRoundId = existingInTx.roundId;
                     return;
                 }
             }
+
+            // Enforce lock transactionally on the authoritative document using database time
+            const activeRound = await ActiveRound.findOne({
+                activeSlot: "active",
+                status: "betting",
+                $expr: { $gt: ["$lockAtDate", "$$NOW"] }
+            }).session(session);
+
+            if (!activeRound) {
+                throw new Error("Locked");
+            }
+            actualRoundId = activeRound.roundId;
 
             const user = await User.findOneAndUpdate(
                 { userId: req.user.uid, balance: { $gte: kobo } },
@@ -885,20 +1735,25 @@ app.post('/bet', verifyToken, validate(schemas.bet), async (req, res) => {
                 amount: -kobo,
                 balanceAfter: user.balance,
                 status: 'pending',
-                roundId: game.roundId,
+                roundId: actualRoundId,
                 userColor: color,
                 idempotencyKey: idempotencyKey || null
             }], { session });
             const b = await Bet.create([{
                 userId: req.user.uid,
                 username,
-                roundId: game.roundId,
+                roundId: actualRoundId,
                 color,
                 amount: kobo,
                 transactionId: tx[0]._id
             }], { session });
             betObj = b[0];
-            await pubClient.hIncrBy(`pools:${game.roundId}`, color, kobo);
+
+            // Mutate ActiveRound to conflict with any concurrent lock transition
+            activeRound.betCount = (activeRound.betCount || 0) + 1;
+            activeRound.totalWageredKobo = (activeRound.totalWageredKobo || 0) + kobo;
+            activeRound.stateVersion++;
+            await activeRound.save({ session });
 
             // Notify Bet Placed
             createNotification(io, {
@@ -907,28 +1762,59 @@ app.post('/bet', verifyToken, validate(schemas.bet), async (req, res) => {
                 body: `Your bet of ₦${amount.toLocaleString()} on ${color} has been placed.`,
                 type: 'bet',
                 route: '/bet_history',
-                metadata: { roundId: game.roundId, color, amount },
+                metadata: { roundId: actualRoundId, color, amount },
                 category: 'game',
-                idempotencyKey: idempotencyKey ? `notif_${idempotencyKey}` : `bet_${game.roundId}_${betObj._id}`
+                idempotencyKey: idempotencyKey ? `notif_${idempotencyKey}` : `bet_${actualRoundId}_${betObj._id}`
             });
         });
+
         if (betObj) {
+            await broadcastInvalidation('pool', actualRoundId);
+            // Redis pool update executes ONLY after MongoDB transaction has committed successfully!
+            const redisStart = Date.now();
+            console.log(`[REDIS DIAGNOSTIC] Pre-hIncrBy check for round ${actualRoundId} | pubClient.isReady: ${pubClient.isReady} | pubClient.isOpen: ${pubClient.isOpen}`);
+            try {
+                await Promise.race([
+                    pubClient.hIncrBy(`pools:${actualRoundId}`, color, kobo),
+                    new Promise((_, reject) => setTimeout(() => reject(new Error("Redis HINCRBY timeout")), 4000))
+                ]);
+                const redisDuration = Date.now() - redisStart;
+                console.log(`✅ [REDIS DIAGNOSTIC] hIncrBy completed successfully in ${redisDuration}ms for round ${actualRoundId}`);
+            } catch (redisErr) {
+                const redisDuration = Date.now() - redisStart;
+                console.error(`⚠️ [REDIS DIAGNOSTIC] hIncrBy non-fatal warning after ${redisDuration}ms for round ${actualRoundId}:`, redisErr.message);
+            }
+
             const mapped = mapBet(betObj);
             io.emit("new_bet", mapped);
             adminIo.emit("new_bet", mapped);
             adminIo.emit("stats_update");
         }
+
+        const simulateTimeout = (process.env.NODE_ENV === 'test' && process.env.ALLOW_TEST_HOOKS === 'true' && mongoose.connection.name === 'colorpool_test' && ['127.0.0.1', 'localhost'].includes(mongoose.connection.host) && req.headers['x-test-simulate-timeout'] === 'true');
+        if (simulateTimeout) {
+            console.log(`[TEST HOOK] Destroying socket immediately before res.json() to simulate lost HTTP response.`);
+            res.socket?.destroy();
+            return;
+        }
+
         res.json({ success: true, data: { balance: bal / 100 } });
     } catch (e) {
         if (e.code === 11000 && idempotencyKey) {
-            const user = await User.findOne({ userId: req.user.uid });
-            return res.json({ success: true, data: { balance: (user?.balance || 0) / 100 }, replayed: true });
+            const existingTx = await Transaction.findOne({ userId: req.user.uid, idempotencyKey, type: 'bet' });
+            if (existingTx) {
+                if (existingTx.amount !== -kobo || existingTx.userColor !== color) {
+                    return res.status(409).json({ success: false, error: "Idempotency conflict: transaction parameters do not match original request" });
+                }
+                const user = await User.findOne({ userId: req.user.uid });
+                return res.json({ success: true, data: { balance: (user?.balance || 0) / 100 }, replayed: true });
+            }
         }
         res.status(400).json({ success: false, error: e.message });
     } finally { session.endSession(); }
 });
 
-app.post('/initialize-payment', verifyToken, validate(schemas.deposit), async (req, res) => {
+app.post('/initialize-payment', checkFinancialReadiness, strictLimiter, verifyToken, validate(schemas.deposit), async (req, res) => {
     try {
         const amount = req.body.amount;
         const r = await paystackAxios.post('/transaction/initialize', { email: req.body.email, amount: Math.floor(amount * 100), metadata: { userId: req.user.uid } }, { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` } });
@@ -1054,6 +1940,7 @@ app.get('/my-bets', verifyToken, async (req, res) => {
 });
 
 app.get('/all-bets', verifyToken, async (req, res) => {
+    if (!game) return res.json({ success: true, data: [] });
     const bets = await Bet.find({ roundId: game.roundId }).sort({ time: -1 }).limit(50);
     res.json({ success: true, data: bets.map(mapBet) });
 });
@@ -1145,7 +2032,7 @@ app.post('/claim-bonus', verifyToken, async (req, res) => {
     } catch (e) { res.status(400).json({ success: false, error: e.message }); } finally { session.endSession(); }
 });
 
-app.post('/withdraw', verifyToken, validate(schemas.withdraw), async (req, res) => {
+app.post('/withdraw', checkFinancialReadiness, strictLimiter, verifyToken, validate(schemas.withdraw), async (req, res) => {
     const kobo = Math.floor(req.body.amount * 100);
     const session = await mongoose.startSession();
     try {
@@ -1314,6 +2201,7 @@ app.get('/admin/round-analytics', verifyAdmin, async (req, res) => {
 });
 
 app.post('/admin/force-winner', verifyAdmin, async (req, res) => {
+    if (!game) return res.status(400).json({ success: false, error: "Game not ready" });
     const { color, reason } = req.body;
     if (!['green', 'purple', 'blue'].includes(color)) return res.status(400).json({ success: false, error: "Invalid color" });
     game.forcedWinner = color;
@@ -1435,8 +2323,26 @@ app.post('/admin/user/adjust-balance', verifyAdmin, validate(schemas.adjustBalan
     const session = await mongoose.startSession();
     try {
         await session.withTransaction(async () => {
-            const user = await User.findOneAndUpdate({ userId: req.body.userId }, { $inc: { balance: kobo } }, { session, new: true });
-            if (!user) throw new Error("User not found");
+            const targetUser = await User.findOne({ userId: req.body.userId }).session(session);
+            if (!targetUser) {
+                throw new Error("User not found");
+            }
+
+            let filter = { userId: req.body.userId };
+            if (kobo < 0) {
+                filter.balance = { $gte: Math.abs(kobo) };
+            }
+
+            const user = await User.findOneAndUpdate(
+                filter,
+                { $inc: { balance: kobo } },
+                { session, new: true }
+            );
+
+            if (!user) {
+                throw new Error("Insufficient funds for debit adjustment");
+            }
+
             const tx = await Transaction.create([{ userId: req.body.userId, type: kobo > 0 ? 'bonus' : 'adjustment', amount: kobo, balanceAfter: user.balance, description: `Admin Adjustment: ${req.body.reason}`, processedBy: req.user.uid }], { session });
             io.to(req.body.userId).emit("balance_update", { balance: user.balance / 100 });
 
@@ -1567,18 +2473,125 @@ async function initConfig() {
         { key: 'referral_reward_wagering_multiplier', value: 0, description: 'Wagering requirement multiplier for Referral Rewards' }
     ];
 
-    for (const conf of defaultConfig) {
-        await Config.findOneAndUpdate(
-            { key: conf.key },
-            { $setOnInsert: conf },
-            { upsert: true }
-        );
-    }
+    await Promise.all(defaultConfig.map(async (conf) => {
+        try {
+            console.log(`[STARTUP] Initializing config key: ${conf.key}...`);
+            await Config.findOneAndUpdate(
+                { key: conf.key },
+                { $setOnInsert: conf },
+                { upsert: true }
+            );
+            console.log(`✅ [STARTUP] Config key initialized: ${conf.key}`);
+        } catch (confErr) {
+            if (confErr.code === 11000) {
+                const existingConf = await Config.findOne({ key: conf.key });
+                if (existingConf) {
+                    console.log(`ℹ️ [STARTUP] Config key verified to exist (concurrent insert handled): ${conf.key}`);
+                } else {
+                    console.error(`❌ [STARTUP FATAL] Config key ${conf.key} reported duplicate key 11000 but record not found:`, confErr.message);
+                    throw confErr;
+                }
+            } else {
+                console.error(`❌ [STARTUP FATAL] Failed to initialize config key ${conf.key}:`, confErr.message || confErr);
+                throw confErr;
+            }
+        }
+    }));
 }
 
-if (MONGO_URI) mongoose.connect(MONGO_URI).then(() => {
-    console.log("✅ DB Connected");
-    startGameLoop();
-    initConfig();
+app.use((err, req, res, next) => {
+    if (err && (err.message.includes('Rate limiting service unavailable') || err.message.includes('Redis'))) {
+        return res.status(503).json({ success: false, error: "Service temporarily unavailable due to rate limiter storage outage. Please try again later." });
+    }
+    next(err);
 });
-server.listen(PORT, () => console.log(`🚀 Server running`));
+
+if (MONGO_URI) {
+    mongoose.connection.on('disconnected', () => {
+        serverReady = false;
+        gameReady = false;
+        financialReady = false;
+    });
+    mongoose.connection.on('connected', () => {
+        serverReady = true;
+        financialReady = true;
+    });
+
+    const MONGODB_MAX_POOL_SIZE = parseInt(process.env.MONGODB_MAX_POOL_SIZE || "100", 10);
+    const MONGODB_MIN_POOL_SIZE = parseInt(process.env.MONGODB_MIN_POOL_SIZE || "10", 10);
+    const MONGODB_MAX_CONNECTING = parseInt(process.env.MONGODB_MAX_CONNECTING || "20", 10);
+    const MONGODB_WAIT_QUEUE_TIMEOUT_MS = parseInt(process.env.MONGODB_WAIT_QUEUE_TIMEOUT_MS || "5000", 10);
+
+    console.log(`[STARTUP] Connecting to MongoDB (maxPoolSize: ${MONGODB_MAX_POOL_SIZE}, minPoolSize: ${MONGODB_MIN_POOL_SIZE}, maxConnecting: ${MONGODB_MAX_CONNECTING})...`);
+    mongoose.connect(MONGO_URI, {
+        maxPoolSize: MONGODB_MAX_POOL_SIZE,
+        minPoolSize: MONGODB_MIN_POOL_SIZE,
+        maxConnecting: MONGODB_MAX_CONNECTING,
+        waitQueueTimeoutMS: MONGODB_WAIT_QUEUE_TIMEOUT_MS
+    }).then(async () => {
+        console.log("✅ [STARTUP] DB Connected successfully.");
+
+        const HOST = process.env.HOST || '127.0.0.1';
+        console.log(`[STARTUP] Starting HTTP server listen on ${HOST}:${PORT}...`);
+        server.listen(PORT, HOST, () => {
+            console.log(`🚀 Server running on ${HOST}:${PORT}`);
+            console.log(`[INSTANCE_ID] ${INSTANCE_ID}`);
+        });
+
+        console.log("[STARTUP] Connecting Redis clients...");
+        await pubClient.connect();
+        await subClient.connect();
+        await stateSubClient.connect();
+        console.log("✅ [STARTUP] Redis Connected successfully.");
+        serverReady = true;
+        financialReady = true;
+
+        // Background initialization tasks (non-blocking)
+        (async () => {
+            try {
+                console.log("[STARTUP] Subscribing to 'game_state_updates'...");
+                await stateSubClient.subscribe('game_state_updates', (message) => {
+                    if (!isMaster) {
+                        try {
+                            const updatedGame = JSON.parse(message);
+                            if (isValidGameState(updatedGame)) {
+                                if (updatedGame.stateVersion > stateVersion) {
+                                    game = updatedGame;
+                                    stateVersion = updatedGame.stateVersion;
+                                }
+                            }
+                        } catch (e) {}
+                    }
+                });
+                console.log("✅ [STARTUP] Redis subscription established.");
+
+                console.log("[STARTUP] Running initial leader election / round synchronization...");
+                await electLeader(true);
+                gameReady = true;
+                console.log("✅ [STARTUP] Leader election / round synchronization completed.");
+
+                if (!global.electionTimerSet) {
+                    setInterval(electLeader, 2000);
+                    global.electionTimerSet = true;
+                }
+
+                if (!global.gameLoopStarted) {
+                    console.log("[STARTUP] Starting game loop...");
+                    startGameLoop();
+                    global.gameLoopStarted = true;
+                    console.log("✅ [STARTUP] Game loop started.");
+                }
+
+                console.log("[STARTUP] Initializing admin configurations...");
+                await initConfig();
+                console.log("✅ [STARTUP] Admin configurations initialized.");
+            } catch (bgErr) {
+                console.error("❌ [STARTUP BACKGROUND ERROR]", bgErr.stack || bgErr.message);
+            }
+        })();
+    }).catch(e => {
+        console.error("❌ [STARTUP FATAL] Backend startup failed during connection phase:");
+        console.error(e.stack || e.message || e);
+        process.exit(1);
+    });
+}
