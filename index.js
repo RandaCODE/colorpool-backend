@@ -2531,7 +2531,7 @@ if (MONGO_URI) {
     }).then(async () => {
         console.log("✅ [STARTUP] DB Connected successfully.");
 
-        const HOST = process.env.HOST || '127.0.0.1';
+        const HOST = process.env.HOST || '0.0.0.0';
         console.log(`[STARTUP] Starting HTTP server listen on ${HOST}:${PORT}...`);
         server.listen(PORT, HOST, () => {
             console.log(`🚀 Server running on ${HOST}:${PORT}`);
