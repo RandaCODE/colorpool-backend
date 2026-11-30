@@ -1092,9 +1092,11 @@ async function finalizeRound() {
     const winner = game.winner;
     const session = await mongoose.startSession();
     const settledEvents = [];
+    let newlyFinalized = false;
     try {
         await session.withTransaction(async () => {
             settledEvents.length = 0;
+            newlyFinalized = false;
             await verifyMasterControlWrite(session);
             const activeRound = await ActiveRound.findOne({ activeSlot: "active", roundId }).session(session);
             if (!activeRound) return; // Already finalized
@@ -1280,12 +1282,22 @@ async function finalizeRound() {
                 runId: process.env.TEST_RUN_ID || (game ? game.roundId : null),
                 timestamp: new Date()
             }], { session });
+            newlyFinalized = true;
         });
+
+        // A previous attempt may already have committed this round. Treat that
+        // as success without emitting duplicate settlement events.
+        if (!newlyFinalized) {
+            const existingRound = await Round.findOne({ roundId }).select('_id').lean();
+            return !!existingRound;
+        }
+
         await broadcastInvalidation('pool', roundId);
         await broadcastInvalidation('history');
 
-        // The database transaction is committed at this point. Now deliver
-        // the settlement to clients in a deterministic order.
+        // The database transaction is committed at this point. Only now may
+        // clients see the result or receive authoritative wallet updates.
+        io.emit("round_result", { winner, roundId });
         for (const event of settledEvents) {
             io.emit("bet_settled", event.bet);
 
