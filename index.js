@@ -265,12 +265,13 @@ async function getUserProfileMetadata(userId) {
     }
 }
 
-const redisRateLimitStore = {
+function createRedisRateLimitStore(prefix) {
+  return {
     init: function(options) {
         this.windowMs = options.windowMs;
     },
     increment: async function(key) {
-        const redisKey = `ratelimit:${key}`;
+        const redisKey = `ratelimit:${prefix}:${key}`;
         if (!pubClient.isOpen || !pubClient.isReady) {
             throw new Error("Rate limiting service unavailable (Redis disconnected)");
         }
@@ -286,15 +287,17 @@ const redisRateLimitStore = {
     },
     decrement: async function(key) {
         try {
-            await pubClient.decr(`ratelimit:${key}`);
+            await pubClient.decr(`ratelimit:${prefix}:${key}`);
         } catch (e) {}
     },
     resetKey: async function(key) {
         try {
-            await pubClient.del(`ratelimit:${key}`);
+            await pubClient.del(`ratelimit:${prefix}:${key}`);
         } catch (e) {}
     }
-};
+  };
+}
+const redisRateLimitStore = createRedisRateLimitStore('strict');
 
 // Key by the caller's token when present. Keying by IP alone would let thousands of players
 // behind one mobile-carrier address block each other.
@@ -830,7 +833,7 @@ const generalLimiter = rateLimit({
     passOnStoreError: true,
     skip: (req) => req.path === '/paystack/webhook',
     keyGenerator: limiterKey,
-    store: redisRateLimitStore,
+    store: createRedisRateLimitStore('general'),
     message: { success: false, error: "Too many requests, please slow down." }
 });
 app.use(generalLimiter);
@@ -1137,25 +1140,31 @@ async function getAdminAnalytics() {
     return { pools, liabilities, exposure, totalPoolKobo: totalPool };
 }
 
-async function finalizeRound() {
-    const roundId = game.roundId;
-    const winner = game.winner;
+async function finalizeRound(override = null) {
+    // override = { roundId, winner, snap } is used to settle a round that was missed earlier.
+    const roundId = override ? override.roundId : game.roundId;
+    const winner = override ? override.winner : game.winner;
     // The live "game" object is replaced when the next round starts; settle from a snapshot.
-    const gameSnap = structuredClone(game);
+    const gameSnap = override ? override.snap : structuredClone(game);
     const session = await mongoose.startSession();
     const settledEvents = [];
+    const pendingNotifications = [];
+    const bonusStakes = new Map(); // userId -> { total, colors:Set }
     let newlyFinalized = false;
     try {
         await session.withTransaction(async () => {
             settledEvents.length = 0;
+            pendingNotifications.length = 0;
             newlyFinalized = false;
             await verifyMasterControlWrite(session);
-            const activeRound = await ActiveRound.findOne({ activeSlot: "active", roundId }).session(session);
-            if (!activeRound) return; // Already finalized
+            // Find the round whether or not it still holds the active slot. Before, a round that had
+            // already moved on without being settled was silently skipped and its bets stayed unsettled forever.
+            const activeRound = await ActiveRound.findOne({ roundId }).session(session);
+            if (!activeRound) return; // unknown round
+
+            if (await Round.findOne({ roundId }).session(session)) return; // already settled
 
             await ActiveRound.updateOne({ _id: activeRound._id }, { $unset: { activeSlot: 1 }, $set: { status: "completed", fencingEpoch: myFencingEpoch } }).session(session);
-
-            if (await Round.findOne({ roundId }).session(session)) return;
 
             const colorStats = {
                 green: { players: 0, amount: 0 },
@@ -1172,7 +1181,7 @@ async function finalizeRound() {
             // has actually stored the result.
 
             const bets = await Bet.find({ roundId }).session(session);
-            const bonusStakes = new Map(); // userId -> { total, colors:Set }
+            bonusStakes.clear(); // reset on every attempt of the transaction
             for (const bet of bets) {
                 const color = bet.color.toLowerCase();
                 if (colorStats[color]) {
@@ -1219,8 +1228,8 @@ async function finalizeRound() {
                     }], { session });
                     winningPlayers.push({ username: bet.username, userId: bet.userId, betAmount: bet.amount, winningAmount: payoutKobo });
 
-                    // Notify WIN
-                    createNotification(io, {
+                    // Notify WIN (queued; sent only after the database commit)
+                    pendingNotifications.push({
                         uid: bet.userId,
                         title: 'You Won! 🏆',
                         body: `Congratulations! Your bet on ${bet.color} won ₦${(payoutKobo / 100).toLocaleString()}.`,
@@ -1235,8 +1244,8 @@ async function finalizeRound() {
                 } else {
                     losingPlayers.push({ username: bet.username, userId: bet.userId, color: bet.color, betAmount: bet.amount });
 
-                    // Notify LOSS
-                    createNotification(io, {
+                    // Notify LOSS (queued; sent only after the database commit)
+                    pendingNotifications.push({
                         uid: bet.userId,
                         title: 'Bet Result',
                         body: `Your bet on ${bet.color} lost. The winning color was ${winner}.`,
@@ -1282,8 +1291,8 @@ async function finalizeRound() {
                         referral.qualified = true;
                         referral.rewardPending = true;
 
-                        // Notify Referrer
-                        createNotification(io, {
+                        // Notify Referrer (queued; sent only after the database commit)
+                        pendingNotifications.push({
                             uid: referral.referrerId,
                             title: 'Referral Qualified 👥',
                             body: 'Your referred user has completed all qualification requirements. Your referral reward is now pending release.',
@@ -1310,15 +1319,8 @@ async function finalizeRound() {
                 }
             }
 
-            // Bonus wagering: one update per player per round, inside this transaction (so a retry
-            // cannot count it twice). Backing several colours in one round is hedging, so it
-            // does not count toward bonus requirements.
-            for (const [stakeUserId, info] of bonusStakes) {
-                await updateBonusProgress(io, stakeUserId, {
-                    fullStake: info.total,
-                    bonusStake: info.colors.size > 1 ? 0 : info.total
-                }, session);
-            }
+            // Bonus wagering progress is applied after the commit (below), so a problem in a
+            // secondary feature can never block payouts.
 
             const houseProfitKobo = totalBetsKobo - totalPayoutKobo;
             const houseEdge = totalBetsKobo > 0 ? ((totalBetsKobo - totalPayoutKobo) / totalBetsKobo) * 100 : 0;
@@ -1363,7 +1365,7 @@ async function finalizeRound() {
 
         // The database transaction is committed at this point. Only now may
         // clients see the result or receive authoritative wallet updates.
-        io.emit("round_result", { winner, roundId });
+        if (!override) io.emit("round_result", { winner, roundId });
         for (const event of settledEvents) {
             io.emit("bet_settled", event.bet);
 
@@ -1378,6 +1380,17 @@ async function finalizeRound() {
             }
         }
 
+        // Win/loss notifications go out only now that the payout is committed.
+        for (const n of pendingNotifications) createNotification(io, n);
+
+        // Bonus wagering progress: best effort, counted once per player per round. Backing several
+        // colours in one round is hedging, so it does not count toward bonus requirements.
+        for (const [stakeUserId, info] of bonusStakes) {
+            try {
+                await updateBonusProgress(io, stakeUserId, { fullStake: info.total, bonusStake: info.colors.size > 1 ? 0 : info.total });
+            } catch (bonusErr) { console.error('Bonus progress update failed for', stakeUserId, bonusErr.message); }
+        }
+
         io.emit("transaction_update");
         adminIo.emit("stats_update");
         adminIo.emit("transaction_update");
@@ -1385,12 +1398,59 @@ async function finalizeRound() {
     } catch (e) { console.error("❌ Finalize Error:", e.message); } finally { session.endSession(); }
 }
 
+    // Settles any round whose bets were left unsettled (a failed settlement, restart or master change
+    // during the result window). Nothing retried these before, so those bets stayed stuck forever.
+    let recoveryTickCounter = 0;
+    let unsettledRecoveryRunning = false;
+    async function recoverUnsettledRounds() {
+        if (unsettledRecoveryRunning || !isMaster || !game) return;
+        unsettledRecoveryRunning = true;
+        try {
+            const cutoff = new Date(Date.now() - 45000);
+            const roundIds = await Bet.distinct('roundId', { settled: false, time: { $lt: cutoff } });
+            for (const rid of roundIds) {
+                if (!rid || rid === game.roundId) continue;
+                if (await Round.findOne({ roundId: rid }).select('_id').lean()) continue;
+                const ar = await ActiveRound.findOne({ roundId: rid }).lean();
+                if (!ar) { console.error(`[RECOVERY] Round ${rid} has unsettled bets but no round record to settle from`); continue; }
+                let recWinner = ar.winner;
+                if (!recWinner) {
+                    // Same provably fair formula the live game uses.
+                    const h = crypto.createHash('sha256').update(`${ar.serverSeed}:${ar.clientSeed}:${ar.roundId}`).digest('hex');
+                    const num = parseInt(h.substring(0, 8), 16) / 0xffffffff;
+                    recWinner = num < 0.485 ? "green" : (num < 0.808 ? "purple" : "blue");
+                }
+                console.warn(`[RECOVERY] Settling missed round ${rid} (winner ${recWinner})`);
+                await finalizeRound({
+                    roundId: rid,
+                    winner: recWinner,
+                    snap: {
+                        roundId: ar.roundId, status: 'completed', winner: recWinner,
+                        startedAtMs: ar.startedAtMs, lockAtMs: ar.lockAtMs, resultAtMs: ar.resultAtMs, endsAtMs: ar.endsAtMs,
+                        stateVersion: ar.stateVersion, serverSeed: ar.serverSeed, serverSeedHash: ar.serverSeedHash, clientSeed: ar.clientSeed,
+                        isForced: false, forcedWinner: null, forcedBy: null, riskSnapshot: null,
+                        timeline: { startedAt: new Date(ar.startedAtMs), lockedAt: new Date(ar.lockAtMs), resultAt: new Date(ar.resultAtMs), completedAt: null }
+                    }
+                });
+            }
+        } catch (e) {
+            console.error('[RECOVERY] Unsettled round check failed:', e.message);
+        } finally {
+            unsettledRecoveryRunning = false;
+        }
+    }
+
     function startGameLoop() {
+        let tickBusy = false;
         setInterval(async () => {
+            if (tickBusy) return; // never let two ticks run at once
+            tickBusy = true;
+            try {
             if (!isMaster || !game) return;
 
             const now = Date.now();
             game.time = Math.max(0, Math.ceil((game.endsAtMs - now) / 1000));
+            if (++recoveryTickCounter % 10 === 0) recoverUnsettledRounds();
 
             if (!game.hashEmitted && game.serverSeedHash) {
                 game.hashEmitted = true;
@@ -1466,7 +1526,8 @@ async function finalizeRound() {
                         hydrateGameState(updatedActiveRound);
                         game.timeline.resultAt = new Date(updatedActiveRound.resultAtMs);
                         // finalizeRound emits the result only after wallet and bet settlement commits.
-                        await finalizeRound();
+                        // It runs in the background so a slow settlement cannot freeze the countdown.
+                        finalizeRound().catch(e => console.error("Settlement error:", e.message));
                     }
                 } catch (e) {
                     console.error("Result transition error:", e.message);
@@ -1541,6 +1602,11 @@ async function finalizeRound() {
         const analytics = await getAdminAnalytics();
         const adminResponse = await getFullGameResponse();
         adminIo.emit("admin_game_update", { ...adminResponse, ...analytics, forcedWinner: game.forcedWinner });
+            } catch (tickErr) {
+                console.error('Game loop tick error:', tickErr.message);
+            } finally {
+                tickBusy = false;
+            }
     }, 1000);
 }
 
@@ -1775,6 +1841,7 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
     const session = await mongoose.startSession();
     try {
         let bal = 0; let betObj = null; let actualRoundId = targetRoundId;
+        let betNotification = null;
         await session.withTransaction(async () => {
             // Secondary check within transaction scope for concurrent requests
             if (idempotencyKey) {
@@ -1828,14 +1895,11 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
             }], { session });
             betObj = b[0];
 
-            // Mutate ActiveRound to conflict with any concurrent lock transition
-            activeRound.betCount = (activeRound.betCount || 0) + 1;
-            activeRound.totalWageredKobo = (activeRound.totalWageredKobo || 0) + kobo;
-            activeRound.stateVersion++;
-            await activeRound.save({ session });
+            // The lock is enforced above against the database clock ($$NOW vs lockAtDate). Writing to the
+            // shared ActiveRound document on every bet made all bets queue behind each other.
 
-            // Notify Bet Placed
-            createNotification(io, {
+            // Notify Bet Placed (queued; sent only after the commit)
+            betNotification = {
                 uid: req.user.uid,
                 title: 'Bet Placed',
                 body: `Your bet of ₦${amount.toLocaleString()} on ${color} has been placed.`,
@@ -1844,10 +1908,11 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
                 metadata: { roundId: actualRoundId, color, amount },
                 category: 'game',
                 idempotencyKey: idempotencyKey ? `notif_${idempotencyKey}` : `bet_${actualRoundId}_${betObj._id}`
-            });
+            };
         });
 
         if (betObj) {
+            if (betNotification) createNotification(io, betNotification);
             await broadcastInvalidation('pool', actualRoundId);
             // Redis pool update executes ONLY after MongoDB transaction has committed successfully!
             const redisStart = Date.now();
@@ -2775,6 +2840,11 @@ if (MONGO_URI) {
                 });
                 console.log("✅ [STARTUP] Redis subscription established.");
 
+                try {
+                    await Promise.all([MasterControl.init(), ActiveRound.init()]);
+                } catch (idxErr) {
+                    console.error('[STARTUP] Index check warning (continuing):', idxErr.message);
+                }
                 console.log("[STARTUP] Running initial leader election / round synchronization...");
                 await electLeader(true);
                 gameReady = true;
