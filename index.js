@@ -296,12 +296,19 @@ const redisRateLimitStore = {
     }
 };
 
+// Key by the caller's token when present. Keying by IP alone would let thousands of players
+// behind one mobile-carrier address block each other.
+function limiterKey(req) {
+    const h = req.headers.authorization;
+    return h ? 'tok:' + crypto.createHash('sha256').update(h).digest('hex') : 'ip:' + req.ip;
+}
+
 const strictLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: 30,
     standardHeaders: true,
     legacyHeaders: false,
-    keyGenerator: (req) => req.user?.uid || req.ip,
+    keyGenerator: limiterKey,
     store: redisRateLimitStore,
     message: { success: false, error: "Rate limit exceeded, please try again later." }
 });
@@ -529,8 +536,17 @@ const server = http.createServer(app);
 server.maxConnections = 25000;
 app.set('trust proxy', 1);
 
+const socketAllowedOrigins = process.env.CORS_ORIGINS
+    ? process.env.CORS_ORIGINS.split(',').map(o => o.trim())
+    : ['http://localhost:3000', 'http://localhost:3001', 'http://localhost:3002'];
+
 const io = new Server(server, {
-    cors: { origin: "*" },
+    cors: {
+        origin: (origin, callback) => {
+            if (!origin || socketAllowedOrigins.includes('*') || socketAllowedOrigins.includes(origin)) callback(null, true);
+            else callback(new Error('Not allowed by CORS'));
+        }
+    },
     pingTimeout: 60000,
     adapter: createAdapter(pubClient, subClient)
 });
@@ -583,7 +599,8 @@ const schemas = {
     }),
     deposit: Joi.object({
         email: Joi.string().email().required(),
-        amount: Joi.number().min(100).max(500000).required()
+        amount: Joi.number().min(100).max(500000).required(),
+        callbackUrl: Joi.string().uri({ scheme: ['https', 'http'] }).max(300).optional()
     }),
     adminAction: Joi.object({
         transactionId: Joi.string().required(),
@@ -674,7 +691,7 @@ io.on("connection", async (socket) => {
 });
 
 adminIo.on("connection", async (socket) => {
-    const response = await getGameResponse();
+    const response = await getFullGameResponse();
     const analytics = await getAdminAnalytics();
     socket.emit("admin_game_update", { ...response, ...analytics, forcedWinner: game ? game.forcedWinner : null });
     emitSupportStats();
@@ -685,24 +702,33 @@ supportIo.on("connection", async (socket) => {
     if (socket.userId) socket.join(`user-support-${socket.userId}`);
     console.log(`Support user connected: ${socket.userId}`);
 
-    socket.on("join_ticket", (ticketId) => {
-        socket.join(`ticket-${ticketId}`);
-        console.log(`User joined ticket room: ticket-${ticketId}`);
+    socket.on("join_ticket", async (ticketId) => {
+        try {
+            const id = String(ticketId || '');
+            const owned = await SupportTicket.findOne({ ticketId: id, userId: socket.userId }).select('_id').lean();
+            if (!owned) return; // not their ticket: ignore silently
+            socket.join(`ticket-${id}`);
+        } catch (e) { console.error("join_ticket error:", e.message); }
     });
 
     socket.on("typing", (data) => {
+        if (!data || !socket.rooms.has(`ticket-${data.ticketId}`)) return;
         socket.to(`ticket-${data.ticketId}`).emit("typing", { type: "Customer", ticketId: data.ticketId });
     });
 
     socket.on("stop_typing", (data) => {
+        if (!data || !socket.rooms.has(`ticket-${data.ticketId}`)) return;
         socket.to(`ticket-${data.ticketId}`).emit("stop_typing", { type: "Customer", ticketId: data.ticketId });
     });
 
     socket.on("messageSeen", async (data) => {
-        const { ticketId, messageIds } = data;
+        const { ticketId, messageIds } = data || {};
         try {
+            if (!Array.isArray(messageIds)) return;
+            const ownTicket = await SupportTicket.findOne({ ticketId: String(ticketId || ''), userId: socket.userId }).select('_id').lean();
+            if (!ownTicket) return;
             await TicketMessage.updateMany(
-                { _id: { $in: messageIds }, senderType: 'Admin' },
+                { _id: { $in: messageIds }, ticketId: ownTicket._id, senderType: 'Admin' },
                 { $set: { read: true, readAt: new Date() } }
             );
             // Notify Admin side
@@ -792,7 +818,22 @@ app.use(cors({
     credentials: true
 }));
 
-app.use(express.json());
+app.use(express.json({
+    verify: (req, res, buf) => { req.rawBody = buf; }
+}));
+
+const generalLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 240,
+    standardHeaders: true,
+    legacyHeaders: false,
+    passOnStoreError: true,
+    skip: (req) => req.path === '/paystack/webhook',
+    keyGenerator: limiterKey,
+    store: redisRateLimitStore,
+    message: { success: false, error: "Too many requests, please slow down." }
+});
+app.use(generalLimiter);
 
 // Inject io and stats helper into request
 app.use((req, res, next) => {
@@ -1030,7 +1071,7 @@ async function getCachedHistoricalRounds() {
         }
     }
 
-    const rounds = await Round.find({ status: "completed" }).sort({ createdAt: -1 }).limit(20).read('primary');
+    const rounds = await Round.find({ settledAt: { $exists: true } }).sort({ createdAt: -1 }).limit(20).read('primary');
     const queryCompletionTimestamp = Date.now();
     const genAfter = historyGeneration;
 
@@ -1046,7 +1087,7 @@ async function getCachedHistoricalRounds() {
     return rounds;
 }
 
-async function getGameResponse() {
+async function getFullGameResponse() {
     if (!game) return { serverTimeMs: Date.now(), pools: { green: 0, purple: 0, blue: 0 }, playersOnline: io.sockets.sockets.size };
     const pools = await getRedisPools(game.roundId);
     const playersOnline = io.sockets.sockets.size;
@@ -1062,6 +1103,15 @@ async function getGameResponse() {
         pools,
         playersOnline
     };
+}
+
+// Public view: the winner is only visible once the result phase starts,
+// and house-risk / admin-override fields are never sent to players.
+async function getGameResponse() {
+    const full = await getFullGameResponse();
+    const { riskSnapshot, isForced, forcedAt, forcedReason, ...publicView } = full;
+    if (publicView.status !== 'result') delete publicView.winner;
+    return publicView;
 }
 
 async function getAdminAnalytics() {
@@ -1090,6 +1140,8 @@ async function getAdminAnalytics() {
 async function finalizeRound() {
     const roundId = game.roundId;
     const winner = game.winner;
+    // The live "game" object is replaced when the next round starts; settle from a snapshot.
+    const gameSnap = structuredClone(game);
     const session = await mongoose.startSession();
     const settledEvents = [];
     let newlyFinalized = false;
@@ -1120,6 +1172,7 @@ async function finalizeRound() {
             // has actually stored the result.
 
             const bets = await Bet.find({ roundId }).session(session);
+            const bonusStakes = new Map(); // userId -> { total, colors:Set }
             for (const bet of bets) {
                 const color = bet.color.toLowerCase();
                 if (colorStats[color]) {
@@ -1144,8 +1197,11 @@ async function finalizeRound() {
 
                 await Bet.updateOne({ _id: bet._id }, { $set: { settled: true, result: isWinner ? "WON" : "LOST", payout: payoutKobo } }).session(session);
 
-                // Update Bonus Progress for every settled bet (Win or Loss)
-                await updateBonusProgress(io, bet.userId, bet.amount);
+                // Collect stakes; bonus progress is applied once per player per round after the loop.
+                if (!bonusStakes.has(bet.userId)) bonusStakes.set(bet.userId, { total: 0, colors: new Set() });
+                const stakeInfo = bonusStakes.get(bet.userId);
+                stakeInfo.total += bet.amount;
+                stakeInfo.colors.add(color);
 
                 if (isWinner) {
                     const user = await User.findOneAndUpdate({ userId: bet.userId }, { $inc: { balance: payoutKobo, "stats.totalWins": 1 } }, { session, new: true });
@@ -1254,12 +1310,22 @@ async function finalizeRound() {
                 }
             }
 
+            // Bonus wagering: one update per player per round, inside this transaction (so a retry
+            // cannot count it twice). Backing several colours in one round is hedging, so it
+            // does not count toward bonus requirements.
+            for (const [stakeUserId, info] of bonusStakes) {
+                await updateBonusProgress(io, stakeUserId, {
+                    fullStake: info.total,
+                    bonusStake: info.colors.size > 1 ? 0 : info.total
+                }, session);
+            }
+
             const houseProfitKobo = totalBetsKobo - totalPayoutKobo;
             const houseEdge = totalBetsKobo > 0 ? ((totalBetsKobo - totalPayoutKobo) / totalBetsKobo) * 100 : 0;
-            game.timeline.completedAt = new Date();
+            gameSnap.timeline.completedAt = new Date();
 
             await Round.create([{
-                ...game,
+                ...gameSnap,
                 winningColor: winner,
                 totalPool: totalBetsKobo,
                 greenPool: colorStats.green.amount,
@@ -1269,17 +1335,17 @@ async function finalizeRound() {
                 totalPayout: totalPayoutKobo,
                 houseProfit: houseProfitKobo,
                 houseEdge: houseEdge,
-                isForced: game.isForced || false,
+                isForced: gameSnap.isForced || false,
                 playerCount: bets.length,
                 colorStats,
                 winningPlayers,
                 losingPlayers,
-                timeline: game.timeline,
-                riskSnapshot: game.riskSnapshot,
+                timeline: gameSnap.timeline,
+                riskSnapshot: gameSnap.riskSnapshot,
                 settlementMasterId: INSTANCE_ID,
                 settlementEpoch: myFencingEpoch,
                 settledAt: new Date(),
-                runId: process.env.TEST_RUN_ID || (game ? game.roundId : null),
+                runId: process.env.TEST_RUN_ID || roundId,
                 timestamp: new Date()
             }], { session });
             newlyFinalized = true;
@@ -1399,8 +1465,8 @@ async function finalizeRound() {
                     if (updatedActiveRound) {
                         hydrateGameState(updatedActiveRound);
                         game.timeline.resultAt = new Date(updatedActiveRound.resultAtMs);
-                        io.emit("round_result", { winner: game.winner });
-                        finalizeRound();
+                        // finalizeRound emits the result only after wallet and bet settlement commits.
+                        await finalizeRound();
                     }
                 } catch (e) {
                     console.error("Result transition error:", e.message);
@@ -1473,7 +1539,8 @@ async function finalizeRound() {
         io.emit("game_update", response);
 
         const analytics = await getAdminAnalytics();
-        adminIo.emit("admin_game_update", { ...response, ...analytics, forcedWinner: game.forcedWinner });
+        const adminResponse = await getFullGameResponse();
+        adminIo.emit("admin_game_update", { ...adminResponse, ...analytics, forcedWinner: game.forcedWinner });
     }, 1000);
 }
 
@@ -1829,7 +1896,18 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
 app.post('/initialize-payment', checkFinancialReadiness, strictLimiter, verifyToken, validate(schemas.deposit), async (req, res) => {
     try {
         const amount = req.body.amount;
-        const r = await paystackAxios.post('/transaction/initialize', { email: req.body.email, amount: Math.floor(amount * 100), metadata: { userId: req.user.uid } }, { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` } });
+        // Browser players are sent back to our own site after paying. Only addresses on the
+        // allowed-origins list are accepted, so this cannot be used to redirect to another site.
+        let callbackUrl;
+        if (req.body.callbackUrl) {
+            try {
+                const origin = new URL(req.body.callbackUrl).origin;
+                if (socketAllowedOrigins.includes(origin)) callbackUrl = origin + '/';
+            } catch (e) { /* ignore an invalid address */ }
+        }
+        const initPayload = { email: req.body.email, amount: Math.floor(amount * 100), metadata: { userId: req.user.uid } };
+        if (callbackUrl) initPayload.callback_url = callbackUrl;
+        const r = await paystackAxios.post('/transaction/initialize', initPayload, { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` } });
 
         const reference = r.data.data.reference;
 
@@ -1849,69 +1927,87 @@ app.post('/initialize-payment', checkFinancialReadiness, strictLimiter, verifyTo
     } catch (e) { res.status(500).json({ success: false }); }
 });
 
-app.get('/verify-payment/:reference', verifyToken, async (req, res) => {
+// =======================
+// DEPOSIT CREDITING (shared by /verify-payment and the Paystack webhook)
+// Idempotent: a payment reference can only ever be credited once.
+// =======================
+async function creditSuccessfulDeposit({ reference, userId, amount }) {
+    const session = await mongoose.startSession();
+    let bal = 0;
     try {
-        const reference = req.params.reference;
-        const r = await paystackAxios.get(`/transaction/verify/${reference}`, { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` } });
-
-        if (r.data.data.status === 'success') {
-            const amount = r.data.data.amount;
-            const userId = r.data.data.metadata.userId;
-            const session = await mongoose.startSession();
-            let bal = 0;
-            try {
-                await session.withTransaction(async () => {
-                    const ex = await Transaction.findOne({ reference }).session(session);
-                    if (ex) {
-                        const u = await User.findOne({ userId }).session(session);
-                        bal = u.balance;
+        await session.withTransaction(async () => {
+                    const existing = await Transaction.findOne({ reference }).session(session);
+                    if (existing) {
+                        if (existing.type !== 'deposit' || existing.userId !== userId) {
+                            const conflict = new Error('Payment reference is already associated with a different transaction');
+                            conflict.statusCode = 409;
+                            throw conflict;
+                        }
+                        const existingUser = await User.findOne({ userId }).session(session);
+                        if (!existingUser) {
+                            const missing = new Error('Wallet owner not found');
+                            missing.statusCode = 404;
+                            throw missing;
+                        }
+                        bal = existingUser.balance;
                         return;
                     }
 
-                    // Phase 2: Referral First Deposit Check
                     const user = await User.findOne({ userId }).session(session);
-                    if (user && user.totalDeposited === 0) {
-                        // Phase 5: Award First Deposit Bonus
-                        await awardBonus(io, userId, 'FIRST_DEPOSIT_BONUS', session);
+                    if (!user) {
+                        const missing = new Error('Wallet owner not found');
+                        missing.statusCode = 404;
+                        throw missing;
+                    }
+
+                    // Preserve existing first-deposit bonus and referral qualification rules.
+                    if (user.totalDeposited === 0) {
+                        await awardBonus(io, userId, 'FIRST_DEPOSIT_BONUS', session, null, { depositAmount: amount });
 
                         const depositConfig = await Config.findOne({ key: 'min_referral_deposit' }).session(session);
                         const minDeposit = depositConfig ? depositConfig.value : 500000;
-
                         if (amount >= minDeposit) {
                             const referral = await ReferralHistory.findOne({ referredUserId: userId, status: 'REGISTERED' }).session(session);
                             if (referral) {
                                 referral.status = 'FIRST_DEPOSIT_COMPLETED';
                                 await referral.save({ session });
-
-                                // Phase 3: Check for qualification if gameplay requirement is met/0
                                 const gameplayConfig = await Config.findOne({ key: 'min_gameplay_requirement' }).session(session);
                                 const requiredGameplay = gameplayConfig ? gameplayConfig.value : 500000;
-
                                 if (referral.wagerVolume >= requiredGameplay) {
                                     referral.status = 'QUALIFIED';
                                     referral.qualified = true;
                                     referral.rewardPending = true;
                                     await referral.save({ session });
-
                                     await User.findOneAndUpdate(
                                         { userId: referral.referrerId },
-                                        { $inc: { qualifiedReferrals: 1, pendingReferrals: -1 } }
-                                    ).session(session);
-
+                                        { $inc: { qualifiedReferrals: 1, pendingReferrals: -1 } },
+                                        { session }
+                                    );
                                     await processReferralReward(io, userId, session);
                                 }
                             }
                         }
                     }
 
-                    const u = await User.findOneAndUpdate({ userId }, { $inc: { balance: amount, totalDeposited: amount } }, { session, new: true });
-                    bal = u.balance;
-                    await Transaction.create([{ userId, type: 'deposit', amount, balanceAfter: u.balance, status: 'success', reference }], { session });
+                    const creditedUser = await User.findOneAndUpdate(
+                        { userId },
+                        { $inc: { balance: amount, totalDeposited: amount } },
+                        { session, new: true }
+                    );
+                    if (!creditedUser) throw new Error('Wallet owner disappeared during deposit processing');
+                    bal = creditedUser.balance;
+                    await Transaction.create([{
+                        userId,
+                        type: 'deposit',
+                        amount,
+                        balanceAfter: creditedUser.balance,
+                        status: 'success',
+                        reference
+                    }], { session });
 
-                    // Notify Deposit Successful
                     createNotification(io, {
                         uid: userId,
-                        title: 'Deposit Successful ✅',
+                        title: 'Deposit Successful',
                         body: `₦${(amount / 100).toLocaleString()} has been credited to your wallet.`,
                         type: 'deposit',
                         priority: 'high',
@@ -1921,16 +2017,102 @@ app.get('/verify-payment/:reference', verifyToken, async (req, res) => {
                         icon: 'check_circle',
                         idempotencyKey: `dep_success_${reference}`
                     });
-                });
-                adminIo.emit("stats_update");
-                res.json({ success: true, data: { balance: bal / 100 } });
-            } finally { session.endSession(); }
-        } else if (['failed', 'cancelled', 'abandoned', 'expired'].includes(r.data.data.status)) {
-            // ONLY notify if Paystack explicitly says it failed/etc
+        });
+        adminIo.emit('stats_update');
+        return bal;
+    } finally {
+        await session.endSession();
+    }
+}
+
+// Paystack webhook: credits deposits even if the user closes the app before verify-payment runs.
+// Authenticity = HMAC-SHA512 signature of the raw body, then the payment is re-checked with Paystack.
+app.post('/paystack/webhook', checkFinancialReadiness, async (req, res) => {
+    try {
+        if (!PAYSTACK_SECRET_KEY) return res.sendStatus(503);
+
+        const signature = String(req.headers['x-paystack-signature'] || '');
+        if (!signature || !req.rawBody) return res.sendStatus(401);
+        const expected = crypto.createHmac('sha512', PAYSTACK_SECRET_KEY).update(req.rawBody).digest('hex');
+        const a = Buffer.from(expected, 'utf8');
+        const b = Buffer.from(signature, 'utf8');
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(401);
+
+        if (req.body?.event !== 'charge.success') return res.sendStatus(200);
+
+        const reference = String(req.body?.data?.reference || '').trim();
+        if (!reference || reference.length > 128 || !/^[A-Za-z0-9._-]+$/.test(reference)) return res.sendStatus(200);
+
+        // Never trust the webhook body alone: confirm with Paystack directly.
+        const r = await paystackAxios.get(`/transaction/verify/${encodeURIComponent(reference)}`, {
+            headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` }
+        });
+        const payment = r?.data?.data;
+        const userId = payment?.metadata?.userId;
+        const amount = payment?.amount;
+        if (!payment || payment.status !== 'success' || payment.currency !== 'NGN' ||
+            !Number.isSafeInteger(amount) || amount <= 0 || typeof userId !== 'string' || !userId.trim()) {
+            console.error('[WEBHOOK] Ignored invalid payment payload for reference', reference);
+            return res.sendStatus(200);
+        }
+
+        await creditSuccessfulDeposit({ reference, userId, amount });
+        return res.sendStatus(200);
+    } catch (error) {
+        // Already processed or permanently unprocessable: acknowledge so Paystack stops retrying.
+        if (error.code === 11000 || error.statusCode === 409 || error.statusCode === 404) {
+            console.error('[WEBHOOK] Not credited (will not retry):', error.message);
+            return res.sendStatus(200);
+        }
+        console.error('[WEBHOOK] Processing error, Paystack will retry:', error.message);
+        return res.sendStatus(500);
+    }
+});
+
+app.get('/verify-payment/:reference', checkFinancialReadiness, strictLimiter, verifyToken, async (req, res) => {
+    const reference = String(req.params.reference || '').trim();
+    if (!reference || reference.length > 128 || !/^[A-Za-z0-9._-]+$/.test(reference)) {
+        return res.status(400).json({ success: false, error: 'Invalid payment reference' });
+    }
+
+    try {
+        if (!PAYSTACK_SECRET_KEY) {
+            return res.status(503).json({ success: false, error: 'Payment verification is not configured' });
+        }
+
+        const r = await paystackAxios.get(`/transaction/verify/${encodeURIComponent(reference)}`, {
+            headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` }
+        });
+        const payment = r?.data?.data;
+        if (!payment || typeof payment !== 'object') {
+            return res.status(502).json({ success: false, error: 'Invalid payment verification response' });
+        }
+
+        if (payment.status === 'success') {
+            const userId = payment.metadata?.userId;
+            const amount = payment.amount;
+            if (payment.currency !== 'NGN' || !Number.isSafeInteger(amount) || amount <= 0 || typeof userId !== 'string' || !userId.trim()) {
+                return res.status(400).json({ success: false, error: 'Payment details are invalid' });
+            }
+            if (userId !== req.user.uid) {
+                return res.status(403).json({ success: false, error: 'This payment does not belong to the authenticated user' });
+            }
+
+            try {
+                const bal = await creditSuccessfulDeposit({ reference, userId, amount });
+                return res.json({ success: true, data: { balance: bal / 100 } });
+            } catch (error) {
+                if (error.statusCode) return res.status(error.statusCode).json({ success: false, error: error.message });
+                if (error.code === 11000) return res.status(409).json({ success: false, error: 'Payment reference has already been processed' });
+                throw error;
+            }
+        }
+
+        if (['failed', 'cancelled', 'abandoned', 'expired'].includes(payment.status)) {
             createNotification(io, {
                 uid: req.user.uid,
-                title: 'Deposit Failed ❌',
-                body: `Your deposit attempt with reference ${reference} was ${r.data.data.status}.`,
+                title: 'Deposit Failed',
+                body: `Your deposit attempt with reference ${reference} was ${payment.status}.`,
                 type: 'deposit',
                 priority: 'normal',
                 route: '/deposit',
@@ -1938,14 +2120,15 @@ app.get('/verify-payment/:reference', verifyToken, async (req, res) => {
                 icon: 'error_outline',
                 idempotencyKey: `dep_failed_${reference}`
             });
-            res.status(400).json({ success: false, error: "Payment failed" });
-        } else {
-            // Still pending or initialized, don't notify failed yet
-            res.json({ success: false, status: r.data.data.status });
+            return res.status(400).json({ success: false, error: 'Payment failed' });
         }
-    } catch (e) { res.status(500).json({ success: false }); }
-});
 
+        return res.json({ success: false, status: payment.status || 'pending' });
+    } catch (e) {
+        console.error('Payment verification failed:', e.message);
+        return res.status(502).json({ success: false, error: 'Unable to verify payment right now' });
+    }
+});
 app.get('/my-bets', verifyToken, async (req, res) => {
     const bets = await Bet.find({ userId: req.user.uid }).sort({ time: -1 }).limit(50);
     res.json({ success: true, data: bets.map(mapBet) });
@@ -2006,7 +2189,7 @@ app.get('/transactions', verifyToken, async (req, res) => {
     const { type } = req.query;
     let q = { userId: req.user.uid };
     if (type === 'game') q.type = { $in: ['bet', 'win'] };
-    else if (type === 'finance') q.type = { $in: ['deposit', 'withdrawal', 'bonus'] };
+    else if (type === 'finance') q.type = { $in: ['deposit', 'withdrawal', 'bonus', 'bonus_conversion', 'referral_reward', 'refund', 'adjustment'] };
     const txs = await Transaction.find(q).sort({ createdAt: -1 }).limit(50);
     res.json({ success: true, data: txs.map(mapTx) });
 });
@@ -2061,6 +2244,15 @@ app.post('/withdraw', checkFinancialReadiness, strictLimiter, verifyToken, valid
 
         let tx = null;
         await session.withTransaction(async () => {
+            const pending = await Transaction.findOne({ userId: req.user.uid, type: 'withdrawal', status: 'pending' }).session(session).select('_id');
+            if (pending) throw new Error("You already have a withdrawal waiting for review.");
+            const sharedAccount = await Transaction.findOne({
+                type: 'withdrawal',
+                'bankDetails.accountNumber': req.body.bankDetails.accountNumber,
+                userId: { $ne: req.user.uid },
+                status: { $in: ['pending', 'success', 'approved', 'completed', 'paid'] }
+            }).session(session).select('_id');
+            if (sharedAccount) throw new Error("This bank account is already linked to another player. Please contact support.");
             const u = await User.findOneAndUpdate({ userId: req.user.uid, balance: { $gte: kobo } }, { $inc: { balance: -kobo } }, { session, new: true });
             if (!u) throw new Error("Insufficient funds");
             const resTx = await Transaction.create([{ userId: req.user.uid, type: 'withdrawal', amount: -kobo, balanceAfter: u.balance, status: 'pending', bankDetails: req.body.bankDetails }], { session });
@@ -2213,9 +2405,15 @@ app.get('/admin/round-analytics', verifyAdmin, async (req, res) => {
 });
 
 app.post('/admin/force-winner', verifyAdmin, async (req, res) => {
+    // A manual result override conflicts with a "provably fair" game. Disabled unless the
+    // operator deliberately sets ALLOW_FORCE_WINNER=true.
+    if (process.env.ALLOW_FORCE_WINNER !== 'true') {
+        return res.status(403).json({ success: false, error: 'Manual result override is disabled.' });
+    }
     if (!game) return res.status(400).json({ success: false, error: "Game not ready" });
     const { color, reason } = req.body;
     if (!['green', 'purple', 'blue'].includes(color)) return res.status(400).json({ success: false, error: "Invalid color" });
+    console.warn('[ADMIN] Forced winner', color, 'by', req.user.uid, 'reason:', reason || 'none');
     game.forcedWinner = color;
     game.forcedBy = req.user.uid;
     game.forcedReason = reason || "Admin override";

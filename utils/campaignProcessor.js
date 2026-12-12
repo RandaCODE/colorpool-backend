@@ -1,5 +1,6 @@
 const { Campaign, Bonus, User } = require('../models');
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 
 /**
  * Checks if a user is eligible for a specific campaign.
@@ -119,6 +120,19 @@ const claimCampaignReward = async (io, userId, campaignId) => {
                 { session, new: true }
             );
 
+            if (!user) throw new Error('User not found');
+
+            // Campaign rewards follow the campaign's own wagering rules (they were being ignored).
+            const rules = campaign.conversionRules || {};
+            const wageringRequired = amount * (rules.wageringMultiplier || 0);
+            const roundsRequired = rules.minRounds || 0;
+            const expiresAt = new Date();
+            expiresAt.setDate(expiresAt.getDate() + (rules.expiryDays || 30));
+            const claimYear = new Date().getFullYear();
+            const dedupeKey = bonusType === 'BIRTHDAY_BONUS'
+                ? `birthday:${campaign.campaignId}:${userId}:${claimYear}`
+                : `campaign:${campaign.campaignId}:${userId}`;
+
             await Bonus.create([{
                 userId,
                 bonusType,
@@ -127,15 +141,26 @@ const claimCampaignReward = async (io, userId, campaignId) => {
                 description: campaign.description,
                 amount,
                 status: 'CLAIMED',
+                conversionStatus: (wageringRequired > 0 || roundsRequired > 0) ? 'LOCKED' : 'READY_TO_CONVERT',
+                wageringRequired,
+                wageringAchieved: 0,
+                roundsRequired,
+                roundsPlayed: 0,
+                expiresAt,
                 claimedAt: new Date(),
-                transactionReference: `CP-${campaign.campaignId}-${Date.now()}`
+                dedupeKey,
+                transactionReference: `CP-${campaign.campaignId}-${crypto.randomUUID()}`
             }], { session });
 
-            // Increment campaign claims
-            await Campaign.updateOne(
-                { campaignId: campaign.campaignId },
+            // Increment claims only while the cap has not been reached (atomic, so the cap cannot be overshot)
+            const claimed = await Campaign.updateOne(
+                {
+                    campaignId: campaign.campaignId,
+                    $or: [{ maxClaims: 0 }, { $expr: { $lt: ['$currentClaims', '$maxClaims'] } }]
+                },
                 { $inc: { currentClaims: 1 } }
             ).session(session);
+            if (claimed.modifiedCount !== 1) throw new Error('This campaign has reached its claim limit');
 
             // Notify user with type-specific messaging
             const { createNotification } = require('./notificationHelper');

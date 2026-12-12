@@ -1,7 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const admin = require('firebase-admin');
-const { User, ReferralHistory, ReferralTransaction, Config } = require('../models');
+const mongoose = require('mongoose');
+const { User, ReferralHistory, ReferralTransaction, Config, Transaction } = require('../models');
 const { createNotification } = require('../utils/notificationHelper');
 
 // Middleware to verify Firebase token
@@ -31,7 +32,7 @@ router.post('/validate', verifyToken, async (req, res) => {
 
         res.json({ success: true, message: 'Valid referral code', referrerName: referrer.email.split('@')[0] });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -65,7 +66,7 @@ router.get('/stats', verifyToken, async (req, res) => {
             }
         });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -88,7 +89,7 @@ router.get('/history', verifyToken, async (req, res) => {
             }))
         });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -110,7 +111,52 @@ router.get('/transactions', verifyToken, async (req, res) => {
             }))
         });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
+    }
+});
+
+// @route   POST /referral/redeem
+// @desc    Move referral earnings into the main wallet. Earnings used to pile up in the referral
+//          wallet with no way to spend or withdraw them.
+router.post('/redeem', verifyToken, async (req, res) => {
+    const session = await mongoose.startSession();
+    try {
+        let result = null;
+        await session.withTransaction(async () => {
+            const current = await User.findOne({ userId: req.user.uid }).session(session);
+            if (!current || !(current.referralWallet > 0)) {
+                const e = new Error('You have no referral earnings to redeem');
+                e.isPublic = true;
+                throw e;
+            }
+            const amount = current.referralWallet;
+            const updated = await User.findOneAndUpdate(
+                { userId: req.user.uid, referralWallet: amount },
+                { $inc: { referralWallet: -amount, balance: amount } },
+                { session, new: true }
+            );
+            if (!updated) {
+                const e = new Error('Your referral balance just changed. Please try again.');
+                e.isPublic = true;
+                throw e;
+            }
+            await Transaction.create([{
+                userId: req.user.uid,
+                username: (updated.email || 'user').split('@')[0],
+                type: 'referral_reward',
+                amount,
+                balanceAfter: updated.balance,
+                description: 'Referral earnings moved to main wallet',
+                status: 'success'
+            }], { session });
+            result = { amount, balance: updated.balance };
+        });
+        if (req.io) req.io.to(req.user.uid).emit('balance_update', { balance: result.balance / 100 });
+        res.json({ success: true, data: { redeemed: result.amount / 100, balance: result.balance / 100 } });
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.isPublic ? e.message : 'Could not complete this request. Please try again.' });
+    } finally {
+        session.endSession();
     }
 });
 

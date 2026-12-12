@@ -1,6 +1,7 @@
 const { User, Bonus, Campaign, Config, Transaction } = require('../models');
 const { createNotification } = require('./notificationHelper');
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 
 /**
  * Updates bonus wagering progress for a user after a bet is settled.
@@ -10,70 +11,57 @@ const mongoose = require('mongoose');
  * @param {number} betAmount - Amount wagered in Kobo
  * @param {Object} [session] - Optional Mongoose session
  */
-const updateBonusProgress = async (io, userId, betAmount, session = null) => {
-    try {
-        const now = new Date();
+const updateBonusProgress = async (io, userId, stake, session = null) => {
+    // "stake" is a plain number (full stake) or { fullStake, bonusStake }.
+    // bonusStake is what counts toward bonus wagering (0 when the player backed several colours
+    // in the same round, because that is hedging). Errors are NOT swallowed: this runs inside the
+    // settlement transaction, so a failure must roll back and retry instead of being half-applied.
+    const fullStake = typeof stake === 'number' ? stake : (stake.fullStake || 0);
+    const bonusStake = typeof stake === 'number' ? stake : (stake.bonusStake || 0);
 
-        // Find all bonuses currently in progress or locked for this user that haven't expired
-        const activeBonuses = await Bonus.find({
-            userId,
-            status: 'CLAIMED',
-            conversionStatus: { $in: ['LOCKED', 'IN_PROGRESS'] },
-            expiresAt: { $gt: now }
-        }).session(session);
+    // Lifetime wager volume always counts the full stake (used by the withdrawal turnover rule).
+    await User.findOneAndUpdate({ userId }, { $inc: { totalWagered: fullStake } }, { session });
 
-        for (const bonus of activeBonuses) {
-            // Update progress
-            bonus.wageringAchieved += betAmount;
-            bonus.roundsPlayed += 1;
+    if (bonusStake <= 0) return;
 
-            if (bonus.conversionStatus === 'LOCKED') {
-                bonus.conversionStatus = 'IN_PROGRESS';
-            }
+    const now = new Date();
+    const activeBonuses = await Bonus.find({
+        userId,
+        status: 'CLAIMED',
+        conversionStatus: { $in: ['LOCKED', 'IN_PROGRESS'] },
+        expiresAt: { $gt: now }
+    }).session(session);
 
-            // Check if requirements met
-            const wageringMet = bonus.wageringAchieved >= bonus.wageringRequired;
-            const roundsMet = bonus.roundsPlayed >= bonus.roundsRequired;
+    for (const bonus of activeBonuses) {
+        bonus.wageringAchieved += bonusStake;
+        bonus.roundsPlayed += 1; // once per player per round
 
-            if (wageringMet && roundsMet) {
-                bonus.conversionStatus = 'READY_TO_CONVERT';
-
-                // Notify user
-                createNotification(io, {
-                    uid: userId,
-                    title: 'Bonus Ready to Convert! 🎊',
-                    body: `Requirements for ${bonus.title} are completed. You can now convert it to your Main Wallet.`,
-                    type: 'bonus',
-                    priority: 'high',
-                    route: '/bonus_center',
-                    category: 'promo',
-                    icon: 'auto_fix_high',
-                    idempotencyKey: `ready_conv_${bonus._id}`
-                });
-
-                io.to(userId).emit('bonus_ready_to_convert', { bonusId: bonus._id, title: bonus.title });
-
-                // Check for Automatic Conversion if enabled in config
-                const autoConvertConfig = await Config.findOne({ key: 'auto_convert_bonuses' }).session(session);
-                if (autoConvertConfig && autoConvertConfig.value === true) {
-                    // Note: Performing conversion here might be complex due to wallet updates
-                    // and transaction history inside a loop. Manual is default and safer.
-                    // If auto-convert is strictly required, we'd trigger it here.
-                }
-            }
-
-            await bonus.save({ session });
+        if (bonus.conversionStatus === 'LOCKED') {
+            bonus.conversionStatus = 'IN_PROGRESS';
         }
 
-        // Update user's lifetime stats and global wager volume
-        await User.findOneAndUpdate(
-            { userId },
-            { $inc: { totalWagered: betAmount } },
-            { session }
-        );
+        const wageringMet = bonus.wageringAchieved >= bonus.wageringRequired;
+        const roundsMet = bonus.roundsPlayed >= bonus.roundsRequired;
 
-    } catch (error) {
-        console.error(`❌ Error updating bonus progress for ${userId}:`, error.message);
+        if (wageringMet && roundsMet) {
+            bonus.conversionStatus = 'READY_TO_CONVERT';
+
+            createNotification(io, {
+                uid: userId,
+                title: 'Bonus Ready to Convert! 🎊',
+                body: `Requirements for ${bonus.title} are completed. You can now convert it to your Main Wallet.`,
+                type: 'bonus',
+                priority: 'high',
+                route: '/bonus_center',
+                category: 'promo',
+                icon: 'auto_fix_high',
+                idempotencyKey: `ready_conv_${bonus._id}`
+            });
+
+            io.to(userId).emit('bonus_ready_to_convert', { bonusId: bonus._id, title: bonus.title });
+        }
+
+        await bonus.save({ session });
     }
 };
 
@@ -159,7 +147,7 @@ const convertBonusToMain = async (io, userId, bonusId, isAdmin = false, adminUid
             // Update status
             bonus.conversionStatus = 'CONVERTED';
             bonus.convertedAt = new Date();
-            bonus.conversionReference = `CONV-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+            bonus.conversionReference = `CONV-${crypto.randomUUID()}`;
             await bonus.save({ session });
 
             // Record transaction

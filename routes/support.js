@@ -93,7 +93,7 @@ router.post('/create', verifyUser, async (req, res) => {
 
         res.json({ success: true, data: ticket });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -102,7 +102,7 @@ router.get('/my-tickets', verifyUser, async (req, res) => {
         const tickets = await SupportTicket.find({ userId: req.user.uid }).sort({ updatedAt: -1 });
         res.json({ success: true, data: tickets });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -133,7 +133,7 @@ router.get('/ticket/:ticketId', verifyUser, async (req, res) => {
 
         res.json({ success: true, data: { ticket, messages } });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -187,7 +187,7 @@ router.post('/ticket/:ticketId/reply', verifyUser, async (req, res) => {
 
         res.json({ success: true, data: newMessage });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -208,7 +208,7 @@ router.get('/admin/stats', verifyAdmin, async (req, res) => {
             data: { open, pending, resolvedToday, closedToday }
         });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -248,7 +248,7 @@ router.get('/admin/list', verifyAdmin, async (req, res) => {
             }
         });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -279,7 +279,7 @@ router.get('/admin/ticket/:ticketId', verifyAdmin, async (req, res) => {
 
         res.json({ success: true, data: { ticket, messages, notes } });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -342,7 +342,7 @@ router.post('/admin/ticket/:ticketId/reply', verifyAdmin, async (req, res) => {
 
         res.json({ success: true, data: newMessage });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -385,7 +385,7 @@ router.post('/admin/ticket/:ticketId/status', verifyAdmin, async (req, res) => {
 
         res.json({ success: true });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -404,7 +404,7 @@ router.post('/admin/ticket/:ticketId/note', verifyAdmin, async (req, res) => {
         await adminNote.save();
         res.json({ success: true, data: adminNote });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 

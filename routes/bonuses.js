@@ -32,7 +32,7 @@ router.get('/summary', verifyToken, async (req, res) => {
             }
         });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -114,7 +114,7 @@ router.get('/active', verifyToken, async (req, res) => {
 
         res.json({ success: true, data: activeBonuses });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -145,7 +145,7 @@ router.get('/conversion-status', verifyToken, async (req, res) => {
             }))
         });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -167,7 +167,7 @@ router.get('/withdrawal-eligibility', verifyToken, async (req, res) => {
         const result = await checkWithdrawalEligibility(req.user.uid);
         res.json({ success: true, data: result });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -212,7 +212,7 @@ router.get('/history', verifyToken, async (req, res) => {
 
         res.json({ success: true, data: history });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -228,7 +228,7 @@ router.get('/coming-soon', verifyToken, async (req, res) => {
         ];
         res.json({ success: true, data: comingSoon });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 

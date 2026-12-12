@@ -1,6 +1,7 @@
 const { User, Bonus, Config, Campaign } = require('../models');
 const { createNotification } = require('./notificationHelper');
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 
 /**
  * Universal Bonus Awarding Engine
@@ -11,7 +12,7 @@ const mongoose = require('mongoose');
  * @param {Object} [providedSession] - Optional Mongoose session
  * @param {string} [campaignId] - Optional campaign ID if linked to a promotional campaign
  */
-const awardBonus = async (io, userId, bonusType, providedSession = null, campaignId = null) => {
+const awardBonus = async (io, userId, bonusType, providedSession = null, campaignId = null, context = {}) => {
     const session = providedSession || await mongoose.startSession();
     const runInInternalTransaction = !providedSession;
 
@@ -57,6 +58,16 @@ const awardBonus = async (io, userId, bonusType, providedSession = null, campaig
                 minRounds = roundsConfig ? roundsConfig.value : 5; // Default 5 rounds
             }
 
+            // A first-deposit bonus must be tied to the deposit: minimum deposit, and never more than 100% of it.
+            if (bonusType === 'FIRST_DEPOSIT_BONUS') {
+                const depositAmount = Number(context.depositAmount || 0);
+                const minDepConfig = await Config.findOne({ key: 'first_deposit_bonus_min_deposit' }).session(sess);
+                const minDeposit = minDepConfig ? minDepConfig.value : 100000; // NGN 1,000 in kobo
+                if (depositAmount < minDeposit) return;
+                amount = Math.min(amount, depositAmount);
+            }
+            if (!(amount > 0)) return;
+
             const title = bonusType.split('_').map(w => w.charAt(0) + w.slice(1).toLowerCase()).join(' ');
 
             // 3. Update User's Bonus Wallet
@@ -80,7 +91,11 @@ const awardBonus = async (io, userId, bonusType, providedSession = null, campaig
 
             const wageringRequired = amount * wageringMultiplier;
 
-            await Bonus.create([{
+            const dedupeKey = bonusType === 'REFERRAL_REWARD'
+                ? undefined
+                : (campaignId ? `campaign:${campaignId}:${userId}` : `${bonusType}:${userId}`);
+
+            const [createdBonus] = await Bonus.create([{
                 userId,
                 bonusType,
                 campaignId,
@@ -95,7 +110,8 @@ const awardBonus = async (io, userId, bonusType, providedSession = null, campaig
                 roundsPlayed: 0,
                 claimedAt: new Date(),
                 expiresAt,
-                transactionReference: `BN-${Date.now()}-${Math.floor(Math.random() * 1000)}`
+                dedupeKey,
+                transactionReference: `BN-${crypto.randomUUID()}`
             }], { session: sess });
 
             // 5. Notify User
@@ -107,7 +123,7 @@ const awardBonus = async (io, userId, bonusType, providedSession = null, campaig
                 priority: 'high',
                 category: 'promo',
                 icon: 'card_giftcard',
-                idempotencyKey: `bonus_${bonusType}_${campaignId || ''}_${userId}_${Date.now()}`
+                idempotencyKey: `bonus_${createdBonus._id}`
             });
 
             // Emit balance update specifically for bonus wallet
@@ -125,6 +141,11 @@ const awardBonus = async (io, userId, bonusType, providedSession = null, campaig
             await logic(session);
         }
     } catch (error) {
+        // A duplicate-key error means this bonus was already awarded (e.g. two requests at once).
+        if (error && error.code === 11000 && runInInternalTransaction) {
+            console.log(`ℹ️ Bonus ${bonusType} already awarded to ${userId}`);
+            return;
+        }
         console.error(`❌ Error awarding ${bonusType} for ${userId}:`, error.message);
         if (runInInternalTransaction) throw error;
     } finally {

@@ -53,7 +53,7 @@ router.get('/active', verifyToken, async (req, res) => {
 
         res.json({ success: true, data: eligibleCampaigns });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -74,7 +74,7 @@ router.get('/details/:campaignId', verifyToken, async (req, res) => {
             }
         });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -108,7 +108,7 @@ router.get('/history', verifyToken, async (req, res) => {
 
         res.json({ success: true, data: history });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 
@@ -129,7 +129,7 @@ router.get('/admin/list', verifyAdmin, async (req, res) => {
         const campaigns = await Campaign.find().sort({ createdAt: -1 });
         res.json({ success: true, data: campaigns });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
 });
 

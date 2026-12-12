@@ -69,6 +69,7 @@ const bonusSchema = new mongoose.Schema({
   roundsRequired: { type: Number, default: 0 },
   roundsPlayed: { type: Number, default: 0 },
   conversionReference: { type: String, unique: true, sparse: true },
+  dedupeKey: { type: String, unique: true, sparse: true }, // one award per player per bonus/campaign
   convertedAt: { type: Date },
 
   earnedAt: { type: Date, default: Date.now },
@@ -197,6 +198,7 @@ const transactionSchema = new mongoose.Schema({
 
 transactionSchema.index({ userId: 1, createdAt: -1 });
 transactionSchema.index({ status: 1, type: 1 });
+transactionSchema.index({ 'bankDetails.accountNumber': 1, type: 1 }, { sparse: true });
 transactionSchema.index(
   { userId: 1, idempotencyKey: 1 },
   {
