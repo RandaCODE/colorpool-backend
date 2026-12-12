@@ -1883,7 +1883,10 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
                 status: 'pending',
                 roundId: actualRoundId,
                 userColor: color,
-                idempotencyKey: idempotencyKey || null
+                // Only store a key when the app sent one. Writing an explicit null collided on the old
+                // global unique index that still exists on the live database, so only the first keyless
+                // bet ever succeeded and every later one failed with E11000.
+                ...(idempotencyKey ? { idempotencyKey } : {})
             }], { session });
             const b = await Bet.create([{
                 userId: req.user.uid,
