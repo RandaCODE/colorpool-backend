@@ -1100,9 +1100,13 @@ async function getFullGameResponse() {
         delete sanitized.serverSeed;
     }
 
+    // "time" is computed from the authoritative end timestamp at the moment of sending (same clock
+    // reading as serverTimeMs), never taken from the last tick, which can be up to 200ms old.
+    const sentAtMs = Date.now();
     return {
         ...sanitized,
-        serverTimeMs: Date.now(),
+        time: Math.max(0, Math.ceil((game.endsAtMs - sentAtMs) / 1000)),
+        serverTimeMs: sentAtMs,
         pools,
         playersOnline
     };
@@ -1113,6 +1117,17 @@ async function getFullGameResponse() {
 async function getGameResponse() {
     const full = await getFullGameResponse();
     const { riskSnapshot, isForced, forcedAt, forcedReason, ...publicView } = full;
+    // The phase players see follows the authoritative timestamps in memory, so a slow database
+    // write for a transition can never delay the lock (10s left) or the reveal (5s left).
+    const nowMs = Date.now();
+    if (publicView.status === 'betting' && typeof publicView.lockAtMs === 'number' && nowMs >= publicView.lockAtMs) {
+        publicView.status = 'locked';
+    }
+    if (publicView.status !== 'result' && typeof publicView.resultAtMs === 'number' && typeof publicView.endsAtMs === 'number'
+        && nowMs >= publicView.resultAtMs && nowMs < publicView.endsAtMs && publicView.winner) {
+        publicView.status = 'result'; // the winner is only ever revealed together with this status
+    }
+    if (publicView.status !== 'betting') publicView.bettingLocked = true;
     if (publicView.status !== 'result') delete publicView.winner;
     return publicView;
 }
@@ -1140,6 +1155,18 @@ async function getAdminAnalytics() {
     return { pools, liabilities, exposure, totalPoolKobo: totalPool };
 }
 
+// Only one settlement attempt per round may run at a time; later callers share it. finalizeRound itself is
+// idempotent (Round guard + per-bet settled flags), so a retry after a failure can never pay twice.
+const settlementInFlight = new Map();
+function settleRound(override = null) {
+    const key = override ? override.roundId : (game && game.roundId);
+    if (!key) return Promise.resolve();
+    if (settlementInFlight.has(key)) return settlementInFlight.get(key);
+    const p = finalizeRound(override).finally(() => settlementInFlight.delete(key));
+    settlementInFlight.set(key, p);
+    return p;
+}
+
 async function finalizeRound(override = null) {
     // override = { roundId, winner, snap } is used to settle a round that was missed earlier.
     const roundId = override ? override.roundId : game.roundId;
@@ -1164,7 +1191,11 @@ async function finalizeRound(override = null) {
 
             if (await Round.findOne({ roundId }).session(session)) return; // already settled
 
-            await ActiveRound.updateOne({ _id: activeRound._id }, { $unset: { activeSlot: 1 }, $set: { status: "completed", fencingEpoch: myFencingEpoch } }).session(session);
+            // A round settled during its processing window is still the live round: the game loop closes it
+            // at its end time. Only rounds that are already over are closed here.
+            if (override || Date.now() >= activeRound.endsAtMs) {
+                await ActiveRound.updateOne({ _id: activeRound._id }, { $unset: { activeSlot: 1 }, $set: { status: "completed", fencingEpoch: myFencingEpoch } }).session(session);
+            }
 
             const colorStats = {
                 green: { players: 0, amount: 0 },
@@ -1360,6 +1391,12 @@ async function finalizeRound(override = null) {
             return !!existingRound;
         }
 
+        // Settlement may finish early (9-6s window); nothing is shown to players before the reveal time.
+        if (!override && gameSnap && typeof gameSnap.resultAtMs === 'number') {
+            const waitMs = gameSnap.resultAtMs - Date.now();
+            if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+        }
+
         await broadcastInvalidation('pool', roundId);
         await broadcastInvalidation('history');
 
@@ -1442,6 +1479,10 @@ async function finalizeRound(override = null) {
 
     function startGameLoop() {
         let tickBusy = false;
+        let lastEffKey = null;      // last phase announced to players (round + phase)
+        let lastBroadcastKey = null;
+        let lastBroadcastMs = 0;
+        let lastRecoveryMs = 0;
         setInterval(async () => {
             if (tickBusy) return; // never let two ticks run at once
             tickBusy = true;
@@ -1450,7 +1491,15 @@ async function finalizeRound(override = null) {
 
             const now = Date.now();
             game.time = Math.max(0, Math.ceil((game.endsAtMs - now) / 1000));
-            if (++recoveryTickCounter % 10 === 0) recoverUnsettledRounds();
+            if (now - lastRecoveryMs >= 10000) { lastRecoveryMs = now; recoverUnsettledRounds(); }
+
+            // Announce each phase change at its exact authoritative timestamp. The database writes for the
+            // transition follow, but players are never kept waiting for them.
+            const effKey = `${game.roundId}:${now >= game.resultAtMs ? 'result' : (now >= game.lockAtMs ? 'locked' : 'betting')}`;
+            if (effKey !== lastEffKey && now < game.endsAtMs) {
+                lastEffKey = effKey;
+                try { io.emit("game_update", await getGameResponse()); lastBroadcastMs = Date.now(); } catch (e) { /* the regular broadcast follows */ }
+            }
 
             if (!game.hashEmitted && game.serverSeedHash) {
                 game.hashEmitted = true;
@@ -1498,6 +1547,11 @@ async function finalizeRound(override = null) {
                         game.forcedWinner = null;
                         game.forcedBy = null;
                         game.riskSnapshot = postCommitRiskSnapshot;
+                        // Result processing happens in the 9-6s window. A short grace lets any bet that was already
+                        // in flight at the lock finish writing. Players see nothing until the 5s reveal.
+                        setTimeout(() => {
+                            settleRound().catch(e => console.error("Early settlement error:", e.message));
+                        }, 2000);
                     }
                 } catch (e) {
                     console.error("Lock transition error:", e.message);
@@ -1527,7 +1581,7 @@ async function finalizeRound(override = null) {
                         game.timeline.resultAt = new Date(updatedActiveRound.resultAtMs);
                         // finalizeRound emits the result only after wallet and bet settlement commits.
                         // It runs in the background so a slow settlement cannot freeze the countdown.
-                        finalizeRound().catch(e => console.error("Settlement error:", e.message));
+                        settleRound().catch(e => console.error("Settlement error:", e.message));
                     }
                 } catch (e) {
                     console.error("Result transition error:", e.message);
@@ -1547,7 +1601,12 @@ async function finalizeRound(override = null) {
                             await ActiveRound.updateOne({ _id: existingActive._id }, { $unset: { activeSlot: 1 }, $set: { status: "completed", fencingEpoch: myFencingEpoch } }).session(session);
                         }
 
-                        const startedAtMs = Date.now();
+                        // Chain rounds back to back: the next round starts exactly where the last one ended, so a
+                        // slightly late tick never stretches a round beyond 30s. If the server was late by more than
+                        // 1.5s the new round starts now, so players still get a full 30s.
+                        const nowForStart = Date.now();
+                        const prevEndsAtMs = existingActive ? existingActive.endsAtMs : null;
+                        const startedAtMs = (prevEndsAtMs && nowForStart >= prevEndsAtMs && nowForStart - prevEndsAtMs < 1500) ? prevEndsAtMs : nowForStart;
                         const newVersion = Math.max(stateVersion + 1, (game ? game.stateVersion : 0) + 1);
                         const sSeed = crypto.randomBytes(32).toString('hex');
                         const sSeedHash = crypto.createHash('sha256').update(sSeed).digest('hex');
@@ -1595,19 +1654,25 @@ async function finalizeRound(override = null) {
                 }
             }
 
-        await pubClient.publish('game_state_updates', JSON.stringify(game));
+        const bcastKey = `${game.roundId}:${game.status}`;
+        const doBroadcast = bcastKey !== lastBroadcastKey || Date.now() - lastBroadcastMs >= 1000;
+        if (doBroadcast) {
+            lastBroadcastKey = bcastKey;
+            lastBroadcastMs = Date.now();
+            await pubClient.publish('game_state_updates', JSON.stringify(game));
+        }
         const response = await getGameResponse();
-        io.emit("game_update", response);
+        if (doBroadcast) io.emit("game_update", response);
 
         const analytics = await getAdminAnalytics();
         const adminResponse = await getFullGameResponse();
-        adminIo.emit("admin_game_update", { ...adminResponse, ...analytics, forcedWinner: game.forcedWinner });
+        if (doBroadcast) adminIo.emit("admin_game_update", { ...adminResponse, ...analytics, forcedWinner: game.forcedWinner });
             } catch (tickErr) {
                 console.error('Game loop tick error:', tickErr.message);
             } finally {
                 tickBusy = false;
             }
-    }, 1000);
+    }, 200);
 }
 
 // =======================
