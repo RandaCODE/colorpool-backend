@@ -1090,9 +1090,11 @@ async function getCachedHistoricalRounds() {
     return rounds;
 }
 
-async function getFullGameResponse() {
+async function getFullGameResponse(fast = false) {
     if (!game) return { serverTimeMs: Date.now(), pools: { green: 0, purple: 0, blue: 0 }, playersOnline: io.sockets.sockets.size };
-    const pools = await getRedisPools(game.roundId);
+    // Phase announcements (lock / reveal) must never wait for a database read: betting is closed by then,
+    // so the last known pools are final. Normal updates still read the pools as before.
+    const pools = (fast && poolCache[game.roundId]) ? poolCache[game.roundId].pools : await getRedisPools(game.roundId);
     const playersOnline = io.sockets.sockets.size;
     const { forcedWinner, forcedBy, hashEmitted, ...sanitized } = game;
 
@@ -1114,8 +1116,8 @@ async function getFullGameResponse() {
 
 // Public view: the winner is only visible once the result phase starts,
 // and house-risk / admin-override fields are never sent to players.
-async function getGameResponse() {
-    const full = await getFullGameResponse();
+async function getGameResponse(fast = false) {
+    const full = await getFullGameResponse(fast);
     const { riskSnapshot, isForced, forcedAt, forcedReason, ...publicView } = full;
     // The phase players see follows the authoritative timestamps in memory, so a slow database
     // write for a transition can never delay the lock (10s left) or the reveal (5s left).
@@ -1498,7 +1500,7 @@ async function finalizeRound(override = null) {
             const effKey = `${game.roundId}:${now >= game.resultAtMs ? 'result' : (now >= game.lockAtMs ? 'locked' : 'betting')}`;
             if (effKey !== lastEffKey && now < game.endsAtMs) {
                 lastEffKey = effKey;
-                try { io.emit("game_update", await getGameResponse()); lastBroadcastMs = Date.now(); } catch (e) { /* the regular broadcast follows */ }
+                try { io.emit("game_update", await getGameResponse(true)); lastBroadcastMs = Date.now(); } catch (e) { /* the regular broadcast follows */ }
             }
 
             if (!game.hashEmitted && game.serverSeedHash) {
