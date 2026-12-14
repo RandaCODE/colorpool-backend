@@ -1580,7 +1580,8 @@ async function finalizeRound(override = null) {
         if (unsettledRecoveryRunning || !isMaster || !game) return;
         unsettledRecoveryRunning = true;
         try {
-            const cutoff = new Date(Date.now() - 45000);
+            // A round lasts 30s, so a bet older than 35s belongs to a round that has already ended.
+            const cutoff = new Date(Date.now() - 35000);
             const roundIds = await Bet.distinct('roundId', { settled: false, time: { $lt: cutoff } });
             for (const rid of roundIds) {
                 if (!rid || rid === game.roundId) continue;
@@ -1595,7 +1596,8 @@ async function finalizeRound(override = null) {
                     recWinner = num < 0.485 ? "green" : (num < 0.808 ? "purple" : "blue");
                 }
                 console.warn(`[RECOVERY] Settling missed round ${rid} (winner ${recWinner})`);
-                await finalizeRound({
+                // Through settleRound so it never runs alongside a normal settlement of the same round.
+                await settleRound({
                     roundId: rid,
                     winner: recWinner,
                     snap: {
@@ -1628,7 +1630,7 @@ async function finalizeRound(override = null) {
 
             const now = Date.now();
             game.time = Math.max(0, Math.ceil((game.endsAtMs - now) / 1000));
-            if (now - lastRecoveryMs >= 10000) { lastRecoveryMs = now; recoverUnsettledRounds(); }
+            if (now - lastRecoveryMs >= 5000) { lastRecoveryMs = now; recoverUnsettledRounds(); }
 
             // Announce each phase change at its exact authoritative timestamp. The database writes for the
             // transition follow, but players are never kept waiting for them.
@@ -1684,7 +1686,12 @@ async function finalizeRound(override = null) {
                         game.riskSnapshot = postCommitRiskSnapshot;
                         // Result processing happens in the 9-6s window. A short grace lets any bet that was already
                         // in flight at the lock finish writing. Players see nothing until the 5s reveal.
+                        // Settle THIS round. Without the round check, a round switch within these 2s (e.g. a
+                        // master catching up after a lease gap) made this settle the NEW round instead,
+                        // leaving the old round's bets PENDING until the recovery sweep picked them up.
+                        const lockedRoundId = updatedActiveRound.roundId;
                         setTimeout(() => {
+                            if (!game || game.roundId !== lockedRoundId) return; // the result phase settles it
                             settleRound().catch(e => console.error("Early settlement error:", e.message));
                         }, 2000);
                     }

@@ -157,6 +157,9 @@ const userSchema = new mongoose.Schema({
 
 const betSchema = new mongoose.Schema({
   userId: { type: String, index: true },
+  // Display name shown in the live bets feed. Without this field Mongoose silently dropped the
+  // username on save, so every bet appeared as "Unknown".
+  username: { type: String, default: 'Player' },
   roundId: { type: String, index: true },
   color: String,
   amount: { type: Number, required: true }, // KOBO
