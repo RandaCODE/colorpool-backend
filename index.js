@@ -917,6 +917,13 @@ const RESULT_AT = 5;
 let stateVersion = 0;
 let game = null;
 
+// Instant round switching: state shared by the phase timers, the game loop and the bet route.
+let lastAnnouncedKey = null;   // last phase announced to players (round + phase), so nothing is sent twice
+let phaseTimersRoundId = null;
+let phaseTimers = [];
+let roundSwitchPromise = null; // set while the next round is being announced / stored
+let pendingNewRound = null;    // a round players were told about that is not stored in the database yet
+
 function hydrateGameState(activeRound) {
     const preserveTimeline = game ? game.timeline : { startedAt: new Date(activeRound.startedAtMs), lockedAt: null, resultAt: null, completedAt: null };
     const preserveRisk = game ? game.riskSnapshot : null;
@@ -944,6 +951,134 @@ function hydrateGameState(activeRound) {
         hashEmitted: (game && game.roundId === activeRound.roundId) ? game.hashEmitted : false
     };
     stateVersion = activeRound.stateVersion;
+    schedulePhaseTimers();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instant round switching and exact phase announcements.
+// Each phase change (lock at 10s, reveal at 5s, next round at 0s) is announced from its own timer at
+// the authoritative timestamp, from memory. Database writes for the transition follow, so a slow
+// database can never delay what players see.
+// ---------------------------------------------------------------------------------------------
+async function announcePhase() {
+    if (!isMaster || !game) return;
+    const now = Date.now();
+    if (now >= game.endsAtMs) return;
+    const key = `${game.roundId}:${now >= game.resultAtMs ? 'result' : (now >= game.lockAtMs ? 'locked' : 'betting')}`;
+    if (key === lastAnnouncedKey) return;
+    lastAnnouncedKey = key;
+    try { io.emit("game_update", await getGameResponse(true)); } catch (e) { /* the regular broadcast follows */ }
+}
+
+function schedulePhaseTimers() {
+    if (!game || phaseTimersRoundId === game.roundId) return;
+    for (const t of phaseTimers) clearTimeout(t);
+    phaseTimers = [];
+    phaseTimersRoundId = game.roundId;
+    const rid = game.roundId;
+    const at = (ms, fn) => {
+        // +2ms so a timer that fires a hair early still lands after the boundary.
+        const t = setTimeout(() => { if (game && game.roundId === rid) fn(); }, Math.max(0, ms - Date.now()) + 2);
+        if (t.unref) t.unref();
+        phaseTimers.push(t);
+    };
+    at(game.lockAtMs, () => { announcePhase(); });
+    at(game.resultAtMs, () => { announcePhase(); });
+    at(game.endsAtMs, () => { switchToNextRound().catch(e => console.error('Round switch error:', e.message)); });
+}
+
+// Starts the next round the moment the current one ends: it is decided in memory and announced at once,
+// and stored in the database right after. Safe to call from the timer and the game loop together.
+function switchToNextRound() {
+    if (roundSwitchPromise) return roundSwitchPromise;
+    const p = (async () => {
+        if (!isMaster || !game) { pendingNewRound = null; return; }
+        // A round that was announced earlier but could not be stored yet: finish storing it first.
+        if (pendingNewRound) { await persistNewRound(); return; }
+        if (Date.now() < game.endsAtMs) return;
+
+        // Chain rounds back to back: the next round starts exactly where the last one ended, so a
+        // slightly late tick never stretches a round beyond 30s. If the server was late by more than
+        // 1.5s the new round starts now, so players still get a full 30s.
+        const prevEndsAtMs = game.endsAtMs;
+        const nowForStart = Date.now();
+        const startedAtMs = (nowForStart >= prevEndsAtMs && nowForStart - prevEndsAtMs < 1500) ? prevEndsAtMs : nowForStart;
+        const newVersion = Math.max(stateVersion + 1, game.stateVersion + 1);
+        const sSeed = crypto.randomBytes(32).toString('hex');
+        const sSeedHash = crypto.createHash('sha256').update(sSeed).digest('hex');
+
+        const newRoundData = {
+            roundId: `R-${startedAtMs}`,
+            activeSlot: "active",
+            status: "betting",
+            startedAtMs,
+            lockAtMs: startedAtMs + 20000,
+            resultAtMs: startedAtMs + 25000,
+            endsAtMs: startedAtMs + 30000,
+            lockAtDate: new Date(startedAtMs + 20000),
+            fencingEpoch: myFencingEpoch,
+            stateVersion: newVersion,
+            clientSeed: `CLIENT_${startedAtMs}`,
+            serverSeed: sSeed,
+            serverSeedHash: sSeedHash
+        };
+
+        pendingNewRound = newRoundData;
+        hydrateGameState(newRoundData);
+        const sentAtMs = Date.now();
+        io.emit("round_started", {
+            roundId: game.roundId,
+            startedAtMs: game.startedAtMs,
+            lockAtMs: game.lockAtMs,
+            resultAtMs: game.resultAtMs,
+            endsAtMs: game.endsAtMs,
+            stateVersion: game.stateVersion,
+            time: Math.max(0, Math.ceil((game.endsAtMs - sentAtMs) / 1000)),
+            serverTimeMs: sentAtMs,
+            status: game.status,
+            bettingLocked: false,
+            pools: { green: 0, purple: 0, blue: 0 },
+            playersOnline: io.sockets.sockets.size
+        });
+        await persistNewRound();
+    })();
+    roundSwitchPromise = p;
+    p.finally(() => { if (roundSwitchPromise === p) roundSwitchPromise = null; }).catch(() => {});
+    return p;
+}
+
+// Stores the round players were already told about, and closes the previous one. Retried by the game loop
+// until it succeeds. Bets that arrive meanwhile wait for this to finish.
+async function persistNewRound() {
+    const data = pendingNewRound;
+    if (!data) return true;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        if (!isMaster) { pendingNewRound = null; return false; } // the new master recovers from the database
+        if (process.env.NODE_ENV === 'test' && process.env.ALLOW_TEST_HOOKS === 'true' && process.env.TEST_NEW_ROUND_SAVE_DELAY_MS) {
+            await new Promise(resolve => setTimeout(resolve, Number(process.env.TEST_NEW_ROUND_SAVE_DELAY_MS) || 0));
+        }
+        const session = await mongoose.startSession();
+        try {
+            await session.withTransaction(async () => {
+                await verifyMasterControlWrite(session);
+                // An earlier attempt may already have committed this round.
+                if (await ActiveRound.findOne({ roundId: data.roundId }).select('_id').session(session)) return;
+                const existingActive = await ActiveRound.findOne({ activeSlot: "active" }).session(session);
+                if (existingActive) {
+                    await ActiveRound.updateOne({ _id: existingActive._id }, { $unset: { activeSlot: 1 }, $set: { status: "completed", fencingEpoch: myFencingEpoch } }).session(session);
+                }
+                await ActiveRound.create([data], { session });
+            });
+            pendingNewRound = null;
+            return true;
+        } catch (e) {
+            console.error(`New round creation error (attempt ${attempt}):`, e.message);
+            await new Promise(resolve => setTimeout(resolve, 250));
+        } finally {
+            session.endSession();
+        }
+    }
+    return false; // pendingNewRound stays set; the game loop retries on its next tick
 }
 
 async function recoverOrInitializeActiveRound() {
@@ -1497,11 +1632,9 @@ async function finalizeRound(override = null) {
 
             // Announce each phase change at its exact authoritative timestamp. The database writes for the
             // transition follow, but players are never kept waiting for them.
-            const effKey = `${game.roundId}:${now >= game.resultAtMs ? 'result' : (now >= game.lockAtMs ? 'locked' : 'betting')}`;
-            if (effKey !== lastEffKey && now < game.endsAtMs) {
-                lastEffKey = effKey;
-                try { io.emit("game_update", await getGameResponse(true)); lastBroadcastMs = Date.now(); } catch (e) { /* the regular broadcast follows */ }
-            }
+            const announcedBefore = lastAnnouncedKey;
+            await announcePhase();
+            if (lastAnnouncedKey !== announcedBefore) lastBroadcastMs = Date.now();
 
             if (!game.hashEmitted && game.serverSeedHash) {
                 game.hashEmitted = true;
@@ -1592,68 +1725,10 @@ async function finalizeRound(override = null) {
                 }
             }
 
-            if (now >= game.endsAtMs) {
-                const session = await mongoose.startSession();
-                let createdRound = null;
-                try {
-                    await session.withTransaction(async () => {
-                        await verifyMasterControlWrite(session);
-                        const existingActive = await ActiveRound.findOne({ activeSlot: "active" }).session(session);
-                        if (existingActive) {
-                            await ActiveRound.updateOne({ _id: existingActive._id }, { $unset: { activeSlot: 1 }, $set: { status: "completed", fencingEpoch: myFencingEpoch } }).session(session);
-                        }
-
-                        // Chain rounds back to back: the next round starts exactly where the last one ended, so a
-                        // slightly late tick never stretches a round beyond 30s. If the server was late by more than
-                        // 1.5s the new round starts now, so players still get a full 30s.
-                        const nowForStart = Date.now();
-                        const prevEndsAtMs = existingActive ? existingActive.endsAtMs : null;
-                        const startedAtMs = (prevEndsAtMs && nowForStart >= prevEndsAtMs && nowForStart - prevEndsAtMs < 1500) ? prevEndsAtMs : nowForStart;
-                        const newVersion = Math.max(stateVersion + 1, (game ? game.stateVersion : 0) + 1);
-                        const sSeed = crypto.randomBytes(32).toString('hex');
-                        const sSeedHash = crypto.createHash('sha256').update(sSeed).digest('hex');
-
-                        const newRoundData = {
-                            roundId: `R-${startedAtMs}`,
-                            activeSlot: "active",
-                            status: "betting",
-                            startedAtMs,
-                            lockAtMs: startedAtMs + 20000,
-                            resultAtMs: startedAtMs + 25000,
-                            endsAtMs: startedAtMs + 30000,
-                            lockAtDate: new Date(startedAtMs + 20000),
-                            fencingEpoch: myFencingEpoch,
-                            stateVersion: newVersion,
-                            clientSeed: `CLIENT_${startedAtMs}`,
-                            serverSeed: sSeed,
-                            serverSeedHash: sSeedHash
-                        };
-
-                        const created = await ActiveRound.create([newRoundData], { session });
-                        createdRound = created[0];
-                    });
-
-                    if (createdRound) {
-                        hydrateGameState(createdRound);
-                        io.emit("round_started", {
-                            roundId: game.roundId,
-                            startedAtMs: game.startedAtMs,
-                            lockAtMs: game.lockAtMs,
-                            resultAtMs: game.resultAtMs,
-                            endsAtMs: game.endsAtMs,
-                            stateVersion: game.stateVersion,
-                            time: game.time,
-                            status: game.status,
-                            bettingLocked: false,
-                            pools: { green: 0, purple: 0, blue: 0 },
-                            playersOnline: io.sockets.sockets.size
-                        });
-                    }
-                } catch (e) {
-                    console.error("New round creation error:", e.message);
-                } finally {
-                    session.endSession();
-                }
+            // Round end: the next round is announced at once from memory and stored right after. The phase timer
+            // normally does this at the exact end time; the loop is the fallback and retries an unsaved round.
+            if (pendingNewRound || now >= game.endsAtMs) {
+                try { await switchToNextRound(); } catch (e) { console.error("New round creation error:", e.message); }
             }
 
         const bcastKey = `${game.roundId}:${game.status}`;
@@ -1880,6 +1955,11 @@ app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
 app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, verifyToken, validate(schemas.bet), async (req, res) => {
     const { color, amount, idempotencyKey } = req.body;
     const kobo = Math.floor(amount * 100);
+
+    // A round announced a moment ago may still be getting stored: the bet waits for it (a few hundred ms) instead of failing.
+    if (roundSwitchPromise) {
+        try { await Promise.race([roundSwitchPromise, new Promise(resolve => setTimeout(resolve, 6000))]); } catch (e) { /* the game loop reports it */ }
+    }
 
     let targetRoundId = game ? game.roundId : null;
     if (!targetRoundId) {
