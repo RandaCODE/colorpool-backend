@@ -1906,7 +1906,10 @@ app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
                     await ReferralHistory.create({
                         referrerId: referrer.userId,
                         referredUserId: userId,
-                        referredUsername: req.user.email?.split('@')[0] || 'User',
+                        // The chosen username, not the email prefix: this is the
+                        // name the referrer sees in their invite list, and it is
+                        // a signed claim on the verified token, not request body.
+                        referredUsername: req.user.name || req.user.email?.split('@')[0] || 'User',
                         status: 'REGISTERED'
                     });
 

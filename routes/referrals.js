@@ -5,6 +5,7 @@ const mongoose = require('mongoose');
 const rateLimit = require('express-rate-limit');
 const { User, ReferralHistory, ReferralTransaction, Config, Transaction } = require('../models');
 const { createNotification } = require('../utils/notificationHelper');
+const { generateReferralCode } = require('../utils/referralHelper');
 
 // Where a shared referral link points. This used to be https://colorpool.app,
 // a domain nobody owns - DNS has no record for it, so every link a player had
@@ -85,6 +86,37 @@ router.get('/stats', verifyToken, async (req, res) => {
         const user = await User.findOne({ userId: req.user.uid });
         if (!user) return res.status(404).json({ success: false, error: 'User not found' });
 
+        // A referral code is only generated inside the $setOnInsert that creates
+        // a brand new user document, so every account made before the referral
+        // feature existed has none. The link was then built by interpolating it
+        // anyway and came out as "?ref=undefined" - a link that cannot possibly
+        // work, handed to the player as though it could. Generate one the first
+        // time such an account opens this screen; it costs one write, once.
+        let referralCode = user.referralCode;
+        if (!referralCode) {
+            const candidate = await generateReferralCode();
+            // Only writes if the field is still missing, so two requests racing
+            // cannot overwrite each other and hand out two different codes for
+            // the same account.
+            const claimed = await User.findOneAndUpdate(
+                {
+                    userId: req.user.uid,
+                    $or: [{ referralCode: { $exists: false } }, { referralCode: null }, { referralCode: '' }]
+                },
+                { $set: { referralCode: candidate } },
+                { new: true }
+            ).select('referralCode');
+
+            if (claimed) {
+                referralCode = claimed.referralCode;
+            } else {
+                // Another request got there first. Use what is actually stored,
+                // never the candidate this one generated and did not save.
+                const fresh = await User.findOne({ userId: req.user.uid }).select('referralCode').lean();
+                referralCode = fresh && fresh.referralCode ? fresh.referralCode : null;
+            }
+        }
+
         const rewardConfig = await Config.findOne({ key: 'referral_reward_amount' });
         const standardReward = rewardConfig ? rewardConfig.value : 100000;
 
@@ -114,8 +146,13 @@ router.get('/stats', verifyToken, async (req, res) => {
         res.json({
             success: true,
             data: {
-                referralCode: user.referralCode,
-                referralLink: `${REFERRAL_LINK_BASE}?ref=${user.referralCode}`,
+                referralCode: referralCode || '',
+                // Built only from a code that exists. Interpolating a missing
+                // one is what produced "?ref=undefined"; an empty string tells
+                // the app there is nothing shareable yet, which it can act on.
+                referralLink: referralCode
+                    ? `${REFERRAL_LINK_BASE}?ref=${encodeURIComponent(referralCode)}`
+                    : '',
                 totalReferrals: user.totalReferrals,
                 pendingReferrals: user.pendingReferrals,
                 qualifiedReferrals: user.qualifiedReferrals,
