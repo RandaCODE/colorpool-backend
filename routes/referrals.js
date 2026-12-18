@@ -2,8 +2,18 @@ const express = require('express');
 const router = express.Router();
 const admin = require('firebase-admin');
 const mongoose = require('mongoose');
+const rateLimit = require('express-rate-limit');
 const { User, ReferralHistory, ReferralTransaction, Config, Transaction } = require('../models');
 const { createNotification } = require('../utils/notificationHelper');
+
+// Where a shared referral link points. This used to be https://colorpool.app,
+// a domain nobody owns - DNS has no record for it, so every link a player had
+// ever shared led nowhere. Firebase Hosting already serves the web build, so it
+// is somewhere real today and can also host the assetlinks.json that Android
+// App Link verification fetches. Override with REFERRAL_LINK_BASE once a custom
+// domain exists.
+const REFERRAL_LINK_BASE =
+    process.env.REFERRAL_LINK_BASE || 'https://colorpool-972cf.web.app/register';
 
 // Middleware to verify Firebase token
 async function verifyToken(req, res, next) {
@@ -15,6 +25,38 @@ async function verifyToken(req, res, next) {
         next();
     } catch (error) { return res.status(401).json({ success: false, error: 'Invalid session' }); }
 }
+
+// An open endpoint invites code guessing, so it is capped per IP.
+const publicCheckLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Too many attempts. Please wait a moment.' }
+});
+
+// @route   GET /referral/check/:code
+// @desc    Does this referral code exist? Public on purpose: the sign-up form
+//          needs to check a code before the account exists, so it has no token
+//          to present and cannot use /validate.
+//
+//          It answers yes or no and nothing else. /validate returns the
+//          referrer's name, which is fine once you are signed in, but on an
+//          open endpoint it would let anyone walk the code space and harvest
+//          who sits behind each one.
+router.get('/check/:code', publicCheckLimiter, async (req, res) => {
+    try {
+        const code = (req.params.code || '').trim().toUpperCase();
+        if (!code) return res.json({ success: true, data: { valid: false } });
+
+        const exists = await User.exists({ referralCode: code });
+        // 200 either way. An unknown code is a normal answer to this question,
+        // not a failure, and the client wants one response shape.
+        res.json({ success: true, data: { valid: Boolean(exists) } });
+    } catch (error) {
+        res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
+    }
+});
 
 // @route   POST /referral/validate
 // @desc    Validate a referral code
@@ -46,23 +88,44 @@ router.get('/stats', verifyToken, async (req, res) => {
         const rewardConfig = await Config.findOne({ key: 'referral_reward_amount' });
         const standardReward = rewardConfig ? rewardConfig.value : 100000;
 
+        const gameplayConfig = await Config.findOne({ key: 'min_gameplay_requirement' });
+        const requiredGameplay = gameplayConfig ? gameplayConfig.value : 500000;
+
         // Pending rewards: Referrals that have not been paid yet
         const referrals = await ReferralHistory.find({ referrerId: req.user.uid });
         const unpaidCount = referrals.filter(r => !r.rewardPaid).length;
         const pendingRewardKobo = unpaidCount * standardReward;
 
+        // This user's own progress, for when they were themselves invited by
+        // someone. Without it the invited player has no way to see how far they
+        // are from unlocking their reward.
+        const ownReferral = await ReferralHistory.findOne({ referredUserId: req.user.uid });
+        const myProgress = ownReferral
+            ? {
+                wasReferred: true,
+                status: ownReferral.status,
+                wagerVolume: ownReferral.wagerVolume / 100,
+                requiredGameplay: requiredGameplay / 100,
+                qualified: ownReferral.qualified,
+                rewardPaid: ownReferral.rewardPaid
+            }
+            : { wasReferred: false };
+
         res.json({
             success: true,
             data: {
                 referralCode: user.referralCode,
-                referralLink: `https://colorpool.app/ref/${user.referralCode}`,
+                referralLink: `${REFERRAL_LINK_BASE}?ref=${user.referralCode}`,
                 totalReferrals: user.totalReferrals,
                 pendingReferrals: user.pendingReferrals,
                 qualifiedReferrals: user.qualifiedReferrals,
                 referralWallet: user.referralWallet / 100,
                 lifetimeRewards: user.totalReferralEarnings / 100,
                 pendingRewards: pendingRewardKobo / 100,
-                paidRewards: (user.totalReferralEarnings || 0) / 100
+                paidRewards: (user.totalReferralEarnings || 0) / 100,
+                rewardPerSide: standardReward / 100,
+                requiredGameplay: requiredGameplay / 100,
+                myProgress
             }
         });
     } catch (error) {
@@ -75,6 +138,10 @@ router.get('/stats', verifyToken, async (req, res) => {
 router.get('/history', verifyToken, async (req, res) => {
     try {
         const history = await ReferralHistory.find({ referrerId: req.user.uid }).sort({ createdAt: -1 });
+
+        const gameplayConfig = await Config.findOne({ key: 'min_gameplay_requirement' });
+        const requiredGameplay = gameplayConfig ? gameplayConfig.value : 500000;
+
         res.json({
             success: true,
             data: history.map(h => ({
@@ -84,6 +151,11 @@ router.get('/history', verifyToken, async (req, res) => {
                 qualified: h.qualified,
                 rewardPaid: h.rewardPaid,
                 rewardAmount: h.rewardAmount / 100,
+                // Progress toward the gameplay threshold, so an invite that has
+                // not qualified yet shows how far along it is instead of just
+                // sitting there as "pending" with nothing behind it.
+                wagerVolume: h.wagerVolume / 100,
+                requiredGameplay: requiredGameplay / 100,
                 createdAt: h.createdAt,
                 paidAt: h.rewardPaidAt
             }))

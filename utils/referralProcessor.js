@@ -38,7 +38,11 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
 
             const referrerId = referral.referrerId;
 
-            // 3. Update Referrer's Referral Wallet (Separated from main wallet)
+            // 3. Credit both sides. The programme pays the inviter and the person
+            //    they invited the same amount, so a successful referral costs
+            //    2 x rewardAmount in total. Only the referrer used to be paid,
+            //    which meant the invited player was promised a reward on the
+            //    sign-up screen and never received one.
             const referrer = await User.findOneAndUpdate(
                 { userId: referrerId },
                 {
@@ -52,16 +56,41 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
 
             if (!referrer) throw new Error("Referrer user not found");
 
-            // 4. Create Referral Transaction record (Dedicated History)
-            await ReferralTransaction.create([{
-                userId: referrerId,
-                referredUserId: referredUserId,
-                referredUsername: referral.referredUsername,
-                amount: rewardAmount,
-                status: 'success',
-                reason: 'Referral Reward',
-                paidAt: new Date()
-            }], { session: sess });
+            const referredUser = await User.findOneAndUpdate(
+                { userId: referredUserId },
+                {
+                    $inc: {
+                        referralWallet: rewardAmount,
+                        totalReferralEarnings: rewardAmount
+                    }
+                },
+                { session: sess, new: true }
+            );
+
+            if (!referredUser) throw new Error("Referred user not found");
+
+            // 4. One transaction row per side, so each player's own referral
+            //    history shows the credit they actually received.
+            await ReferralTransaction.create([
+                {
+                    userId: referrerId,
+                    referredUserId: referredUserId,
+                    referredUsername: referral.referredUsername,
+                    amount: rewardAmount,
+                    status: 'success',
+                    reason: 'Referral Reward',
+                    paidAt: new Date()
+                },
+                {
+                    userId: referredUserId,
+                    referredUserId: referredUserId,
+                    referredUsername: referral.referredUsername,
+                    amount: rewardAmount,
+                    status: 'success',
+                    reason: 'Welcome Referral Reward',
+                    paidAt: new Date()
+                }
+            ], { session: sess });
 
             // 5. Update Referral History record (Idempotency check passed above)
             referral.status = 'REWARD_PAID';
@@ -71,7 +100,8 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
             referral.rewardPaidAt = new Date();
             await referral.save({ session: sess });
 
-            // 6. Notify Referrer (Reuse existing notification system)
+            // 6. Notify both sides. The idempotency keys differ by recipient, so
+            //    one player's notification cannot swallow the other's.
             createNotification(io, {
                 uid: referrerId,
                 title: 'Referral Reward Received',
@@ -83,7 +113,18 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
                 idempotencyKey: `ref_pay_${referredUserId}`
             });
 
-            console.log(`✅ Referral reward of ₦${rewardAmount/100} paid to ${referrerId} for referring ${referredUserId}`);
+            createNotification(io, {
+                uid: referredUserId,
+                title: 'Welcome Reward Unlocked',
+                body: `You have reached the gameplay requirement. ₦${(rewardAmount / 100).toLocaleString()} has been credited to your Referral Wallet.`,
+                type: 'referral',
+                priority: 'high',
+                category: 'finance',
+                icon: 'payments',
+                idempotencyKey: `ref_welcome_${referredUserId}`
+            });
+
+            console.log(`✅ Referral reward of ₦${rewardAmount/100} paid to BOTH ${referrerId} (referrer) and ${referredUserId} (referred) — ₦${(rewardAmount * 2)/100} total`);
         };
 
         if (runInInternalTransaction) {
