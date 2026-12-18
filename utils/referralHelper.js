@@ -15,8 +15,10 @@ const generateReferralCode = async () => {
             code += chars.charAt(Math.floor(Math.random() * chars.length));
         }
 
-        // Check if code exists
-        const existingUser = await User.findOne({ referralCode: code });
+        // Check if code exists. read('primary'): a secondary that has not caught
+        // up could miss a code minted moments ago and hand out a duplicate, which
+        // the unique index then rejects on write.
+        const existingUser = await User.findOne({ referralCode: code }).read('primary');
         if (!existingUser) {
             isUnique = true;
         }

@@ -50,7 +50,11 @@ router.get('/check/:code', publicCheckLimiter, async (req, res) => {
         const code = (req.params.code || '').trim().toUpperCase();
         if (!code) return res.json({ success: true, data: { valid: false } });
 
-        const exists = await User.exists({ referralCode: code });
+        // read('primary'), not the connection default. This answer gates whether
+        // an account can be created with a code attached, and a code minted
+        // seconds ago has not necessarily reached a secondary yet. Answering "no"
+        // off a stale replica would refuse a brand new player's valid code.
+        const exists = await User.exists({ referralCode: code }).read('primary');
         // 200 either way. An unknown code is a normal answer to this question,
         // not a failure, and the client wants one response shape.
         res.json({ success: true, data: { valid: Boolean(exists) } });
@@ -66,7 +70,8 @@ router.post('/validate', verifyToken, async (req, res) => {
         const { code } = req.body;
         if (!code) return res.status(400).json({ success: false, error: 'Referral code is required' });
 
-        const referrer = await User.findOne({ referralCode: code.toUpperCase() });
+        // Same reason as /check: a freshly minted code must resolve here too.
+        const referrer = await User.findOne({ referralCode: code.toUpperCase() }).read('primary');
         if (!referrer) return res.status(404).json({ success: false, error: 'Invalid referral code' });
 
         if (referrer.userId === req.user.uid) {
@@ -83,7 +88,10 @@ router.post('/validate', verifyToken, async (req, res) => {
 // @desc    Get referral statistics for current user
 router.get('/stats', verifyToken, async (req, res) => {
     try {
-        const user = await User.findOne({ userId: req.user.uid });
+        // read('primary'): the referralCode check below decides whether to mint
+        // a new code. Off a stale replica it would read as missing on an account
+        // that already has one, and mint a fresh code on every call.
+        const user = await User.findOne({ userId: req.user.uid }).read('primary');
         if (!user) return res.status(404).json({ success: false, error: 'User not found' });
 
         // A referral code is only generated inside the $setOnInsert that creates
@@ -112,7 +120,7 @@ router.get('/stats', verifyToken, async (req, res) => {
             } else {
                 // Another request got there first. Use what is actually stored,
                 // never the candidate this one generated and did not save.
-                const fresh = await User.findOne({ userId: req.user.uid }).select('referralCode').lean();
+                const fresh = await User.findOne({ userId: req.user.uid }).select('referralCode').lean().read('primary');
                 referralCode = fresh && fresh.referralCode ? fresh.referralCode : null;
             }
         }

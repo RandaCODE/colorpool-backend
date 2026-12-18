@@ -1894,7 +1894,11 @@ app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
 
             const refCode = req.query.ref || (req.body && req.body.ref);
             if (refCode) {
-                const referrer = await User.findOne({ referralCode: refCode.toUpperCase() }).select('userId').lean();
+                // read('primary'): this is the lookup that decides who gets
+                // credited. A code minted moments ago may not have reached a
+                // secondary, and a miss here is silent - the new player is
+                // attributed to nobody and the inviter never learns why.
+                const referrer = await User.findOne({ referralCode: refCode.toUpperCase() }).select('userId').lean().read('primary');
                 if (referrer && referrer.userId !== userId) {
                     referredBy = referrer.userId;
 
