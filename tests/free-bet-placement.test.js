@@ -19,7 +19,9 @@
  *
  * Every document created for the test players is tagged and deleted at the end;
  * the database is not dropped. Rounds the server's game loop creates while it
- * runs are left behind.
+ * runs are left behind. The server's notifications go to colorpool_test rather
+ * than the live Firestore (tests/notifications-stub.preload.cjs) and are deleted
+ * with the rest.
  */
 require('dotenv').config({ path: require('path').join(__dirname, '../.env') });
 const path = require('path');
@@ -100,6 +102,18 @@ async function waitForSettled(uids) {
 
 const settledCount = uids => Bet.countDocuments({ userId: { $in: uids }, settled: true });
 
+// The server sends notifications without waiting for them, so allow a moment.
+async function waitForNotification(filter, ms = 5000) {
+    const col = mongoose.connection.db.collection('test_notifications');
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+        const n = await col.findOne(filter);
+        if (n) return n;
+        await sleep(200);
+    }
+    return null;
+}
+
 // Answers that mean the request was turned away before anything moved.
 function retryReason(r) {
     if (r.body && r.body.error === 'Locked') return 'a placement reached the lock';
@@ -167,7 +181,9 @@ async function main() {
 
     console.log('  Starting a test server on port ' + PORT + ' ...');
     logFd = fs.openSync(LOG, 'w');
-    server = spawn(process.execPath, ['index.js'], {
+    // The preload keeps the server's notifications out of the live Firestore:
+    // see tests/notifications-stub.preload.cjs.
+    server = spawn(process.execPath, ['-r', path.join(__dirname, 'notifications-stub.preload.cjs'), 'index.js'], {
         cwd: BACKEND,
         env: { ...process.env, NODE_ENV: 'test', ALLOW_TEST_HOOKS: 'true', PORT: String(PORT) },
         stdio: ['ignore', logFd, logFd]
@@ -218,6 +234,10 @@ async function main() {
         c.check('transaction: free, stake recorded, cash balanceAfter unchanged',
             tx && tx.isFreeBet === true && tx.amount === -30000 && tx.balanceAfter === before.balance,
             tx && JSON.stringify({ isFreeBet: tx.isFreeBet, amount: tx.amount, balanceAfter: tx.balanceAfter }));
+        // Found in colorpool_test, which also shows it never went to Firestore.
+        const note = bet ? await waitForNotification({ uid: uidA, idempotencyKey: 'bet_' + bet.roundId + '_' + bet._id }) : null;
+        c.check('notification says it was a free bet', note && /^Your free bet of .300 on blue has been placed\.$/.test(note.body),
+            note ? note.body : 'no notification in colorpool_test');
     });
 
     await runCase('[2] Ordinary bet of N200 on green, same player', [uidA], async c => {
