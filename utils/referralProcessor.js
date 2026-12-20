@@ -6,9 +6,15 @@ const mongoose = require('mongoose');
  * Processes the referral reward for a qualified referral.
  * Implements strict idempotency to prevent double payments.
  *
+ * The reward is a free bet, not cash. It used to be credited to referralWallet,
+ * which POST /referral/redeem turned into withdrawable balance 1:1 with no
+ * wagering at all - two accounts and one deposit were enough to cash it out.
+ * A free bet can only be staked: a winning one pays the winnings, never the
+ * stake (see the settlement loop in index.js), and an unused one expires.
+ *
  * Objectives:
  * When qualified == true && rewardPending == true && rewardPaid == false:
- * - Credit Referral Wallet
+ * - Credit freeBetBalance on both sides and push the expiry out
  * - Update status to REWARD_PAID
  * - Update rewardPending = false, rewardPaid = true, rewardPaidAt = current timestamp
  *
@@ -36,7 +42,46 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
             const rewardConfig = await Config.findOne({ key: 'referral_reward_amount' }).session(sess);
             const rewardAmount = rewardConfig ? rewardConfig.value : 100000; // Default ₦1,000
 
+            // How long the free bet stays usable. Enforced by the /bet update
+            // query rather than a sweep job, so an expired free bet simply cannot
+            // be staked and nothing scheduled can fail and leave it claimable.
+            const expiryConfig = await Config.findOne({ key: 'free_bet_expiry_days' }).session(sess);
+            const configuredDays = expiryConfig ? Number(expiryConfig.value) : NaN;
+            const expiryDays = Number.isFinite(configuredDays) && configuredDays > 0 ? configuredDays : 7;
+            const freeBetExpiresAt = new Date(Date.now() + expiryDays * 24 * 60 * 60 * 1000);
+
+            // A fresh object per call: Mongoose may cast an update in place, and
+            // the same credit is applied to two players.
+            //
+            // $max on the expiry rather than $set, so a player who already holds a
+            // free bet with a later expiry keeps the later date. A new reward can
+            // only ever give them more time, never less.
+            const freeBetCredit = () => ({
+                $inc: {
+                    freeBetBalance: rewardAmount,
+                    totalFreeBetGranted: rewardAmount,
+                    // Face value of rewards earned, which the referral dashboard
+                    // shows as lifetime rewards. A free bet is worth its face value
+                    // to the player even though it cannot be withdrawn as cash.
+                    totalReferralEarnings: rewardAmount
+                },
+                $max: { freeBetExpiresAt }
+            });
+
             const referrerId = referral.referrerId;
+
+            // Both players must exist before anything is written. The callers
+            // (settlement and deposit) run this inside their own transaction and
+            // swallow its errors on purpose, so a referral problem can never block
+            // a payout or a deposit. The cost of that is that a throw AFTER a write
+            // leaves the write to be committed with the referral still unmarked:
+            // one player paid, the other not, and the reward stuck as pending.
+            // Checking up front keeps every failure here before anything changed.
+            const referrerExists = await User.exists({ userId: referrerId }).session(sess);
+            const referredExists = await User.exists({ userId: referredUserId }).session(sess);
+            if (!referrerExists || !referredExists) {
+                throw new Error(`Cannot pay referral reward: ${referrerExists ? 'referred user' : 'referrer'} not found`);
+            }
 
             // 3. Credit both sides. The programme pays the inviter and the person
             //    they invited the same amount, so a successful referral costs
@@ -45,12 +90,7 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
             //    sign-up screen and never received one.
             const referrer = await User.findOneAndUpdate(
                 { userId: referrerId },
-                {
-                    $inc: {
-                        referralWallet: rewardAmount,
-                        totalReferralEarnings: rewardAmount
-                    }
-                },
+                freeBetCredit(),
                 { session: sess, new: true }
             );
 
@@ -58,12 +98,7 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
 
             const referredUser = await User.findOneAndUpdate(
                 { userId: referredUserId },
-                {
-                    $inc: {
-                        referralWallet: rewardAmount,
-                        totalReferralEarnings: rewardAmount
-                    }
-                },
+                freeBetCredit(),
                 { session: sess, new: true }
             );
 
@@ -78,7 +113,7 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
                     referredUsername: referral.referredUsername,
                     amount: rewardAmount,
                     status: 'success',
-                    reason: 'Referral Reward',
+                    reason: 'Referral Free Bet',
                     paidAt: new Date()
                 },
                 {
@@ -87,10 +122,17 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
                     referredUsername: referral.referredUsername,
                     amount: rewardAmount,
                     status: 'success',
-                    reason: 'Welcome Referral Reward',
+                    reason: 'Welcome Free Bet',
                     paidAt: new Date()
                 }
-            ], { session: sess });
+            // ordered: true is required. Mongoose 9 refuses to create several
+            // documents inside a transaction without it, and the error used to
+            // land after both credits above had already been written. The callers
+            // swallow it, so the credits were committed while the history rows,
+            // the REWARD_PAID marker and the notifications below never happened.
+            // Found by running this against a real database; the referral payout
+            // had never completed before.
+            ], { session: sess, ordered: true });
 
             // 5. Update Referral History record (Idempotency check passed above)
             referral.status = 'REWARD_PAID';
@@ -102,10 +144,16 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
 
             // 6. Notify both sides. The idempotency keys differ by recipient, so
             //    one player's notification cannot swallow the other's.
+            // The wording has to say plainly that the stake is not returned. A
+            // player who stakes the full amount on blue expects x5 and sees x4
+            // land; telling them up front is what stops that feeling like a cheat.
+            const freeBetNaira = (rewardAmount / 100).toLocaleString();
+            const validFor = `${expiryDays} day${expiryDays === 1 ? '' : 's'}`;
+
             createNotification(io, {
                 uid: referrerId,
-                title: 'Referral Reward Received',
-                body: `Your referral reward of ₦${(rewardAmount / 100).toLocaleString()} has been credited to your Referral Wallet.`,
+                title: 'Free Bet Received',
+                body: `Your referral qualified. You have a ₦${freeBetNaira} free bet to use on any colour within ${validFor}. If it wins, you keep the profit; the free stake is not returned.`,
                 type: 'referral',
                 priority: 'high',
                 category: 'finance',
@@ -115,8 +163,8 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
 
             createNotification(io, {
                 uid: referredUserId,
-                title: 'Welcome Reward Unlocked',
-                body: `You have reached the gameplay requirement. ₦${(rewardAmount / 100).toLocaleString()} has been credited to your Referral Wallet.`,
+                title: 'Free Bet Unlocked',
+                body: `You reached the gameplay requirement and unlocked a ₦${freeBetNaira} free bet. Use it on any colour within ${validFor}. If it wins, you keep the profit; the free stake is not returned.`,
                 type: 'referral',
                 priority: 'high',
                 category: 'finance',
@@ -124,7 +172,7 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
                 idempotencyKey: `ref_welcome_${referredUserId}`
             });
 
-            console.log(`✅ Referral reward of ₦${rewardAmount/100} paid to BOTH ${referrerId} (referrer) and ${referredUserId} (referred) — ₦${(rewardAmount * 2)/100} total`);
+            console.log(`✅ Referral free bet of ₦${rewardAmount/100} granted to BOTH ${referrerId} (referrer) and ${referredUserId} (referred), usable until ${freeBetExpiresAt.toISOString()}`);
         };
 
         if (runInInternalTransaction) {

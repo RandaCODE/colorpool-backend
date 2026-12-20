@@ -2899,6 +2899,10 @@ async function initConfig() {
         { key: 'min_referral_deposit', value: 500000, description: 'Minimum first deposit for referral qualification (₦5000)' },
         { key: 'min_gameplay_requirement', value: 500000, description: 'Minimum gameplay volume for referral qualification (₦5000)' },
 
+        // Referral free bet. Read by utils/referralProcessor.js when a reward is
+        // granted; falls back to 7 there too, so a missing key is never fatal.
+        { key: 'free_bet_expiry_days', value: 7, description: 'Days a referral free bet stays usable after it is granted' },
+
         // Phase 5: Bonus Configurations
         { key: 'welcome_bonus_enabled', value: true, description: 'Enable Welcome Bonus for new users' },
         { key: 'welcome_bonus', value: 100000, description: 'Welcome Bonus amount in Kobo (₦1000)' },

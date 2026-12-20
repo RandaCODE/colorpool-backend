@@ -1,9 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const admin = require('firebase-admin');
-const mongoose = require('mongoose');
 const rateLimit = require('express-rate-limit');
-const { User, ReferralHistory, ReferralTransaction, Config, Transaction } = require('../models');
+const { User, ReferralHistory, ReferralTransaction, Config } = require('../models');
 const { createNotification } = require('../utils/notificationHelper');
 const { generateReferralCode } = require('../utils/referralHelper');
 
@@ -151,6 +150,13 @@ router.get('/stats', verifyToken, async (req, res) => {
             }
             : { wasReferred: false };
 
+        // Reported as zero once expired, so the app never offers a free bet the
+        // server would refuse. Decided on the server's clock rather than the
+        // phone's, which the player can set to anything.
+        const freeBetLive = user.freeBetBalance > 0
+            && user.freeBetExpiresAt instanceof Date
+            && user.freeBetExpiresAt.getTime() > Date.now();
+
         res.json({
             success: true,
             data: {
@@ -164,7 +170,12 @@ router.get('/stats', verifyToken, async (req, res) => {
                 totalReferrals: user.totalReferrals,
                 pendingReferrals: user.pendingReferrals,
                 qualifiedReferrals: user.qualifiedReferrals,
+                // Always 0 once the migration has run. Kept because app builds
+                // from before the free bet show "Move to Main Wallet" whenever
+                // this is above zero, and that button has to stay hidden.
                 referralWallet: user.referralWallet / 100,
+                freeBetBalance: freeBetLive ? user.freeBetBalance / 100 : 0,
+                freeBetExpiresAt: freeBetLive ? user.freeBetExpiresAt : null,
                 lifetimeRewards: user.totalReferralEarnings / 100,
                 pendingRewards: pendingRewardKobo / 100,
                 paidRewards: (user.totalReferralEarnings || 0) / 100,
@@ -233,48 +244,22 @@ router.get('/transactions', verifyToken, async (req, res) => {
 });
 
 // @route   POST /referral/redeem
-// @desc    Move referral earnings into the main wallet. Earnings used to pile up in the referral
-//          wallet with no way to spend or withdraw them.
-router.post('/redeem', verifyToken, async (req, res) => {
-    const session = await mongoose.startSession();
-    try {
-        let result = null;
-        await session.withTransaction(async () => {
-            const current = await User.findOne({ userId: req.user.uid }).session(session);
-            if (!current || !(current.referralWallet > 0)) {
-                const e = new Error('You have no referral earnings to redeem');
-                e.isPublic = true;
-                throw e;
-            }
-            const amount = current.referralWallet;
-            const updated = await User.findOneAndUpdate(
-                { userId: req.user.uid, referralWallet: amount },
-                { $inc: { referralWallet: -amount, balance: amount } },
-                { session, new: true }
-            );
-            if (!updated) {
-                const e = new Error('Your referral balance just changed. Please try again.');
-                e.isPublic = true;
-                throw e;
-            }
-            await Transaction.create([{
-                userId: req.user.uid,
-                username: (updated.email || 'user').split('@')[0],
-                type: 'referral_reward',
-                amount,
-                balanceAfter: updated.balance,
-                description: 'Referral earnings moved to main wallet',
-                status: 'success'
-            }], { session });
-            result = { amount, balance: updated.balance };
-        });
-        if (req.io) req.io.to(req.user.uid).emit('balance_update', { balance: result.balance / 100 });
-        res.json({ success: true, data: { redeemed: result.amount / 100, balance: result.balance / 100 } });
-    } catch (e) {
-        res.status(400).json({ success: false, error: e.isPublic ? e.message : 'Could not complete this request. Please try again.' });
-    } finally {
-        session.endSession();
-    }
+// @desc    Retired. This used to move the whole referral wallet into the main
+//          balance 1:1 with no wagering requirement, which made the referral
+//          reward withdrawable cash: two accounts and one deposit were enough to
+//          extract it. The reward is a free bet now (utils/referralProcessor.js)
+//          and nothing is credited to the referral wallet any more.
+//
+//          It answers 410 rather than vanishing into a 404 because app builds
+//          released before the change still show "Move to Main Wallet" whenever
+//          referralWallet is above zero, and those players should get a plain
+//          explanation instead of a generic failure. It reads nothing and
+//          writes nothing, so it has no use for a token either.
+router.post('/redeem', (req, res) => {
+    res.status(410).json({
+        success: false,
+        error: 'Referral rewards are now free bets. Please update the app to see and use yours.'
+    });
 });
 
 module.exports = router;
