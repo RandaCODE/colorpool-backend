@@ -14,6 +14,9 @@
  * settlement loop does, inside the caller's transaction, which is where an
  * unordered multi-document create used to fail after both credits had been
  * written - so the referral payout had never once completed.
+ *
+ * Cases [7] to [9] cover the notification queue settlement now passes in, so
+ * that nobody is told about a free bet until the round that granted it commits.
  */
 require('dotenv').config({ path: require('path').join(__dirname, '../.env') });
 const mongoose = require('mongoose');
@@ -153,6 +156,61 @@ async function main() {
     check('marked REWARD_PAID (the step that never ran before)', sH.status === 'REWARD_PAID' && sH.rewardPaid, sH.status);
     check('history rows written', (await ReferralTransaction.countDocuments({ referredUserId: sRedId })) === 2, '');
     check('both notifications queued', sent.length === 2, sent.length);
+
+    // ---- 7. With the caller's queue, as settlement now calls it: nothing is
+    //         sent from inside the transaction; the caller sends after its commit
+    console.log('\n  [7] With a notification queue inside a caller transaction');
+    const qRefId = tag + '_q_referrer', qRedId = tag + '_q_referred';
+    await User.create([
+        { userId: qRefId, email: qRefId + '@test.local', balance: 0 },
+        { userId: qRedId, email: qRedId + '@test.local', balance: 0 }
+    ]);
+    await makeQualified(qRefId, qRedId);
+    sent.length = 0;
+    const queue = [];
+    let granted;
+    let sentInside = -1;
+    const qSession = await mongoose.startSession();
+    try {
+        await qSession.withTransaction(async () => {
+            granted = await processReferralReward(null, qRedId, qSession, queue);
+            sentInside = sent.length;
+        });
+    } finally { qSession.endSession(); }
+    check('reports the grant', granted === true, granted);
+    check('nothing sent from inside the transaction', sentInside === 0 && sent.length === 0, sentInside + ' / ' + sent.length);
+    check('both notifications handed to the caller',
+        queue.length === 2 && queue.some(n => n.uid === qRefId && n.title === 'Free Bet Received') && queue.some(n => n.uid === qRedId && n.title === 'Free Bet Unlocked'),
+        JSON.stringify(queue.map(n => [n.uid, n.title])));
+    const qH = await ReferralHistory.findOne({ referredUserId: qRedId }).lean();
+    check('marked REWARD_PAID', qH.status === 'REWARD_PAID' && qH.rewardPaid, qH.status);
+
+    // ---- 8. Nothing left to pay: false, and nothing queued
+    console.log('\n  [8] Same referral again, with a queue');
+    const queue2 = [];
+    let again;
+    const s8 = await mongoose.startSession();
+    try {
+        await s8.withTransaction(async () => { again = await processReferralReward(null, qRedId, s8, queue2); });
+    } finally { s8.endSession(); }
+    check('reports no grant', again === false, again);
+    check('queues nothing', queue2.length === 0, queue2.length);
+
+    // ---- 9. A failure inside the caller's transaction: false, nothing queued,
+    //         so settlement tells the referrer the reward is pending instead
+    console.log('\n  [9] Failure inside a caller transaction');
+    const lone2 = tag + '_lone2', ghost2 = tag + '_ghost2';
+    await User.create({ userId: lone2, email: lone2 + '@test.local', balance: 0 });
+    await makeQualified(lone2, ghost2); // ghost2 has no User document
+    const queue3 = [];
+    let failedGrant;
+    const s9 = await mongoose.startSession();
+    try {
+        await s9.withTransaction(async () => { failedGrant = await processReferralReward(null, ghost2, s9, queue3); });
+    } finally { s9.endSession(); }
+    check('reports no grant, without throwing at the caller', failedGrant === false, failedGrant);
+    check('queues nothing', queue3.length === 0, queue3.length);
+    check('referrer not paid', ((await User.findOne({ userId: lone2 }).lean()).freeBetBalance || 0) === 0, '');
 
     // ---- 4. /referral/redeem no longer moves anything
     console.log('\n  [4] POST /referral/redeem');

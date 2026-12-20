@@ -21,13 +21,26 @@ const mongoose = require('mongoose');
  * @param {Object} io - Socket.io instance
  * @param {string} referredUserId - The user who was referred
  * @param {Object} [providedSession] - Optional Mongoose session for transaction sharing
+ * @param {Array} [notificationQueue] - Optional. With a caller's session, pass the
+ *        caller's post-commit queue: the two notifications are added to it instead
+ *        of being sent, so they go out only once the caller's transaction commits.
+ * @returns {Promise<boolean>} true when this call granted the free bets
  */
-const processReferralReward = async (io, referredUserId, providedSession = null) => {
+const processReferralReward = async (io, referredUserId, providedSession = null, notificationQueue = null) => {
     const session = providedSession || await mongoose.startSession();
     const runInInternalTransaction = !providedSession;
+    // Filled by the logic below and sent (or handed to the caller) only once the
+    // grant is committed, so nobody is told about a free bet that a rolled-back
+    // transaction never gave them.
+    const notifications = [];
+    let granted = false;
 
     try {
         const logic = async (sess) => {
+            // A retried transaction runs this again from the top.
+            notifications.length = 0;
+            granted = false;
+
             // 1. Fetch referral record with lock and strict qualification check
             const referral = await ReferralHistory.findOne({
                 referredUserId,
@@ -142,15 +155,16 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
             referral.rewardPaidAt = new Date();
             await referral.save({ session: sess });
 
-            // 6. Notify both sides. The idempotency keys differ by recipient, so
-            //    one player's notification cannot swallow the other's.
+            // 6. Queue a notification for each side (sent after the commit, see
+            //    the end of this function). The idempotency keys differ by
+            //    recipient, so one player's notification cannot swallow the other's.
             // The wording has to say plainly that the stake is not returned. A
             // player who stakes the full amount on blue expects x5 and sees x4
             // land; telling them up front is what stops that feeling like a cheat.
             const freeBetNaira = (rewardAmount / 100).toLocaleString();
             const validFor = `${expiryDays} day${expiryDays === 1 ? '' : 's'}`;
 
-            createNotification(io, {
+            notifications.push({
                 uid: referrerId,
                 title: 'Free Bet Received',
                 body: `Your referral qualified. You have a ₦${freeBetNaira} free bet to use on any colour within ${validFor}. If it wins, you keep the profit; the free stake is not returned.`,
@@ -161,7 +175,7 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
                 idempotencyKey: `ref_pay_${referredUserId}`
             });
 
-            createNotification(io, {
+            notifications.push({
                 uid: referredUserId,
                 title: 'Free Bet Unlocked',
                 body: `You reached the gameplay requirement and unlocked a ₦${freeBetNaira} free bet. Use it on any colour within ${validFor}. If it wins, you keep the profit; the free stake is not returned.`,
@@ -173,6 +187,7 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
             });
 
             console.log(`✅ Referral free bet of ₦${rewardAmount/100} granted to BOTH ${referrerId} (referrer) and ${referredUserId} (referred), usable until ${freeBetExpiresAt.toISOString()}`);
+            granted = true;
         };
 
         if (runInInternalTransaction) {
@@ -183,9 +198,20 @@ const processReferralReward = async (io, referredUserId, providedSession = null)
     } catch (error) {
         console.error(`❌ Error processing referral reward for ${referredUserId}:`, error.message);
         if (runInInternalTransaction) throw error;
+        return false;
     } finally {
         if (runInInternalTransaction) session.endSession();
     }
+
+    if (Array.isArray(notificationQueue)) {
+        notificationQueue.push(...notifications);
+    } else {
+        // Already committed when this function ran its own transaction. A caller
+        // that passed a session but no queue keeps the old behaviour: sent now,
+        // before that caller's own commit.
+        for (const n of notifications) createNotification(io, n);
+    }
+    return granted;
 };
 
 module.exports = { processReferralReward };

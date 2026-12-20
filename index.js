@@ -1348,6 +1348,9 @@ async function finalizeRound(override = null) {
             };
             let totalBetsKobo = 0;
             let totalPayoutKobo = 0;
+            // Stakes paid from free-bet balances. They count in the pool like any
+            // other stake, but they are not money the house took in.
+            let freeBetStakeKobo = 0;
 
             const winningPlayers = [];
             const losingPlayers = [];
@@ -1364,6 +1367,7 @@ async function finalizeRound(override = null) {
                     colorStats[color].amount += bet.amount;
                 }
                 totalBetsKobo += bet.amount;
+                if (bet.isFreeBet) freeBetStakeKobo += bet.amount;
 
                 if (bet.settled) {
                     if (bet.result === 'WON') {
@@ -1376,25 +1380,36 @@ async function finalizeRound(override = null) {
                 }
 
                 const isWinner = color === winner.toLowerCase();
-                const payoutKobo = isWinner ? bet.amount * multipliers[winner] : 0;
+                // A free bet pays the winnings only. Its stake came out of the
+                // free-bet balance, not money the player deposited, so it is not
+                // handed back: ₦1,000 on blue pays ₦4,000, not ₦5,000. The player
+                // was told this when the free bet was granted.
+                const grossKobo = isWinner ? bet.amount * multipliers[winner] : 0;
+                const payoutKobo = isWinner && bet.isFreeBet ? grossKobo - bet.amount : grossKobo;
                 totalPayoutKobo += payoutKobo;
 
                 await Bet.updateOne({ _id: bet._id }, { $set: { settled: true, result: isWinner ? "WON" : "LOST", payout: payoutKobo } }).session(session);
 
                 // Collect stakes; bonus progress is applied once per player per round after the loop.
+                // A free stake is not the player's money, so it counts toward neither bonus
+                // wagering nor the withdrawal turnover. Its colour still counts as backed, so a
+                // free bet cannot be used to hedge a cash bet that is earning bonus progress.
                 if (!bonusStakes.has(bet.userId)) bonusStakes.set(bet.userId, { total: 0, colors: new Set() });
                 const stakeInfo = bonusStakes.get(bet.userId);
-                stakeInfo.total += bet.amount;
+                if (!bet.isFreeBet) stakeInfo.total += bet.amount;
                 stakeInfo.colors.add(color);
 
                 if (isWinner) {
-                    const user = await User.findOneAndUpdate({ userId: bet.userId }, { $inc: { balance: payoutKobo, "stats.totalWins": 1 } }, { session, new: true });
+                    const winInc = { balance: payoutKobo, "stats.totalWins": 1 };
+                    if (bet.isFreeBet) winInc.totalFreeBetWinnings = payoutKobo;
+                    const user = await User.findOneAndUpdate({ userId: bet.userId }, { $inc: winInc }, { session, new: true });
                     await Transaction.create([{
                         userId: bet.userId,
                         username: bet.username || "User",
                         type: 'win',
                         amount: bet.amount,
                         payout: payoutKobo,
+                        isFreeBet: bet.isFreeBet === true,
                         status: 'success',
                         roundId,
                         winningColor: winner,
@@ -1407,7 +1422,10 @@ async function finalizeRound(override = null) {
                     pendingNotifications.push({
                         uid: bet.userId,
                         title: 'You Won! 🏆',
-                        body: `Congratulations! Your bet on ${bet.color} won ₦${(payoutKobo / 100).toLocaleString()}.`,
+                        // For a free bet the amount is the winnings, which is all it pays.
+                        body: bet.isFreeBet
+                            ? `Congratulations! Your free bet on ${bet.color} won. ₦${(payoutKobo / 100).toLocaleString()} in winnings has been added to your balance.`
+                            : `Congratulations! Your bet on ${bet.color} won ₦${(payoutKobo / 100).toLocaleString()}.`,
                         type: 'bet',
                         priority: 'high',
                         route: '/bet_history',
@@ -1423,7 +1441,7 @@ async function finalizeRound(override = null) {
                     pendingNotifications.push({
                         uid: bet.userId,
                         title: 'Bet Result',
-                        body: `Your bet on ${bet.color} lost. The winning color was ${winner}.`,
+                        body: `Your ${bet.isFreeBet ? 'free bet' : 'bet'} on ${bet.color} lost. The winning color was ${winner}.`,
                         type: 'bet',
                         priority: 'normal',
                         route: '/bet_history',
@@ -1454,8 +1472,10 @@ async function finalizeRound(override = null) {
                     result: isWinner ? "WON" : "LOST"
                 });
 
-                // Phase 2: Referral Gameplay Tracking
-                const referral = await ReferralHistory.findOne({ referredUserId: bet.userId, status: 'FIRST_DEPOSIT_COMPLETED' }).session(session);
+                // Phase 2: Referral Gameplay Tracking. Only cash stakes count toward the
+                // gameplay requirement: a free stake is not the player's money, and
+                // counting it would let the free bet from one referral qualify the next.
+                const referral = bet.isFreeBet ? null : await ReferralHistory.findOne({ referredUserId: bet.userId, status: 'FIRST_DEPOSIT_COMPLETED' }).session(session);
                 if (referral) {
                     referral.wagerVolume += bet.amount;
                     const gameplayConfig = await Config.findOne({ key: 'min_gameplay_requirement' }).session(session);
@@ -1466,18 +1486,6 @@ async function finalizeRound(override = null) {
                         referral.qualified = true;
                         referral.rewardPending = true;
 
-                        // Notify Referrer (queued; sent only after the database commit)
-                        pendingNotifications.push({
-                            uid: referral.referrerId,
-                            title: 'Referral Qualified 👥',
-                            body: 'Your referred user has completed all qualification requirements. Your referral reward is now pending release.',
-                            type: 'referral',
-                            priority: 'high',
-                            category: 'social',
-                            icon: 'verified',
-                            idempotencyKey: `ref_qualified_${bet.userId}`
-                        });
-
                         // Update User Referral Status
                         await User.findOneAndUpdate(
                             { userId: referral.referrerId },
@@ -1486,8 +1494,23 @@ async function finalizeRound(override = null) {
 
                         await referral.save({ session });
 
-                        // Phase 3: Trigger Reward Processing
-                        await processReferralReward(io, bet.userId, session);
+                        // Phase 3: grant both free bets in this same transaction. Their
+                        // notifications join this round's queue, so nobody hears about a
+                        // free bet before it is committed. Only if the grant could not be
+                        // made is the referrer told instead that the reward is pending.
+                        const rewardGranted = await processReferralReward(io, bet.userId, session, pendingNotifications);
+                        if (!rewardGranted) {
+                            pendingNotifications.push({
+                                uid: referral.referrerId,
+                                title: 'Referral Qualified 👥',
+                                body: 'Your referred user has completed all qualification requirements. Your referral reward is now pending release.',
+                                type: 'referral',
+                                priority: 'high',
+                                category: 'social',
+                                icon: 'verified',
+                                idempotencyKey: `ref_qualified_${bet.userId}`
+                            });
+                        }
                     } else {
                         await referral.save({ session });
                     }
@@ -1497,8 +1520,12 @@ async function finalizeRound(override = null) {
             // Bonus wagering progress is applied after the commit (below), so a problem in a
             // secondary feature can never block payouts.
 
-            const houseProfitKobo = totalBetsKobo - totalPayoutKobo;
-            const houseEdge = totalBetsKobo > 0 ? ((totalBetsKobo - totalPayoutKobo) / totalBetsKobo) * 100 : 0;
+            // Profit is cash in minus cash out. A free stake was granted, not paid in,
+            // so it is left out of what the house took; a winning free bet's winnings
+            // are real money out and stay in totalPayout.
+            const cashStakesKobo = totalBetsKobo - freeBetStakeKobo;
+            const houseProfitKobo = cashStakesKobo - totalPayoutKobo;
+            const houseEdge = cashStakesKobo > 0 ? (houseProfitKobo / cashStakesKobo) * 100 : 0;
             gameSnap.timeline.completedAt = new Date();
 
             await Round.create([{
@@ -1510,6 +1537,7 @@ async function finalizeRound(override = null) {
                 bluePool: colorStats.blue.amount,
                 totalBets: totalBetsKobo,
                 totalPayout: totalPayoutKobo,
+                freeBetStake: freeBetStakeKobo,
                 houseProfit: houseProfitKobo,
                 houseEdge: houseEdge,
                 isForced: gameSnap.isForced || false,
@@ -1561,12 +1589,14 @@ async function finalizeRound(override = null) {
             }
         }
 
-        // Win/loss notifications go out only now that the payout is committed.
+        // Win/loss notifications, and those for any referral free bets granted in this
+        // round, go out only now that the payout is committed.
         for (const n of pendingNotifications) createNotification(io, n);
 
         // Bonus wagering progress: best effort, counted once per player per round. Backing several
         // colours in one round is hedging, so it does not count toward bonus requirements.
         for (const [stakeUserId, info] of bonusStakes) {
+            if (info.total <= 0) continue; // free bets only: nothing of the player's own was staked
             try {
                 await updateBonusProgress(io, stakeUserId, { fullStake: info.total, bonusStake: info.colors.size > 1 ? 0 : info.total });
             } catch (bonusErr) { console.error('Bonus progress update failed for', stakeUserId, bonusErr.message); }
@@ -1791,7 +1821,9 @@ const mapTx = t => {
         id: o._id,
         amount: amount,
         payout: payout,
-        profit: Math.max(0, payout - amount),
+        // A free bet's payout is all winnings: its stake was never the player's
+        // money, so taking the stake off again would under-report the win.
+        profit: o.isFreeBet ? payout : Math.max(0, payout - amount),
         color: o.userColor || o.winningColor || 'green',
         balanceAfter: (o.balanceAfter || 0) / 100,
         username: username
@@ -2590,6 +2622,7 @@ app.get('/admin/stats', verifyAdmin, async (req, res) => {
                 totalBets: { $sum: "$totalPool" },
                 totalPayout: { $sum: "$totalPayout" },
                 totalProfit: { $sum: "$houseProfit" },
+                totalFreeBetStakes: { $sum: "$freeBetStake" },
                 count: { $sum: 1 }
             } }
         ]);
@@ -2621,6 +2654,9 @@ app.get('/admin/stats', verifyAdmin, async (req, res) => {
                 totalBets: gme.totalBets / 100,
                 totalPayout: gme.totalPayout / 100,
                 houseProfit: gme.totalProfit / 100,
+                // Stakes paid from referral free bets: included in totalBets, never in
+                // houseProfit, which is why totalBets - totalPayout can exceed it.
+                totalFreeBetStakes: (gme.totalFreeBetStakes || 0) / 100,
                 totalRounds: gme.count,
                 // Support counts
                 openTickets,
@@ -2903,6 +2939,7 @@ app.get('/admin/round-history', verifyAdmin, async (req, res) => {
                         purplePool: (obj.purplePool || 0) / 100,
                         bluePool: (obj.bluePool || 0) / 100,
                         totalPayout: (obj.totalPayout || 0) / 100,
+                        freeBetStake: (obj.freeBetStake || 0) / 100,
                         houseProfit: (obj.houseProfit || 0) / 100,
                         riskSnapshot: obj.riskSnapshot ? {
                             green: (obj.riskSnapshot.green || 0) / 100,
