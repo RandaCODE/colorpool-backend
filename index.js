@@ -26,6 +26,7 @@ const { User, Bet, Transaction, GlobalState, Round, ActiveRound, MasterControl, 
 const { createNotification } = require("./utils/notificationHelper");
 const { generateReferralCode } = require("./utils/referralHelper");
 const { processReferralReward } = require("./utils/referralProcessor");
+const { liveFreeBetKobo } = require("./utils/freeBet");
 const { awardBonus } = require("./utils/bonusProcessor");
 const { updateBonusProgress, checkWithdrawalEligibility } = require("./utils/conversionProcessor");
 
@@ -589,7 +590,13 @@ const schemas = {
     bet: Joi.object({
         color: Joi.string().valid('green', 'purple', 'blue').required(),
         amount: Joi.number().min(100).max(1000000).required(),
-        idempotencyKey: Joi.string().max(128).allow('').optional()
+        idempotencyKey: Joi.string().max(128).allow('').optional(),
+        // Stake from the referral free bet instead of the cash balance.
+        // strict() matters: validate() checks the body but does not replace it
+        // with Joi's converted value, so a lenient boolean would let the string
+        // "true" through to a route that reads it as not-true - and the
+        // player's cash would be spent on a bet they asked to make free.
+        useFreeBet: Joi.boolean().strict().optional()
     }),
     withdraw: Joi.object({
         amount: Joi.number().min(2000).max(500000).required(),
@@ -1885,7 +1892,7 @@ app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
         }
 
         // Attempt single authoritative projection query first (covers 99.9% of polling requests with zero extra queries)
-        let liveUserDoc = await User.findOne({ userId }).select('balance lastBonusClaimTime').lean().read('primary');
+        let liveUserDoc = await User.findOne({ userId }).select('balance lastBonusClaimTime freeBetBalance freeBetExpiresAt').lean().read('primary');
 
         if (!liveUserDoc) {
             // First-time user initialization path (atomic upsert + referral + welcome bonus)
@@ -1950,7 +1957,7 @@ app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
                 await invalidateUserProfile(userId);
             }
 
-            liveUserDoc = await User.findOne({ userId }).select('balance lastBonusClaimTime').lean().read('primary');
+            liveUserDoc = await User.findOne({ userId }).select('balance lastBonusClaimTime freeBetBalance freeBetExpiresAt').lean().read('primary');
         }
 
         const profileMeta = await getUserProfileMetadata(userId);
@@ -1959,7 +1966,10 @@ app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
 
         const history = await getCachedHistoricalRounds();
         const response = await getGameResponse();
-        res.json({ success: true, data: { ...response, balance: currentBalance / 100, colorHistory: history.map(r => r.winner), playStreak: profileMeta.playStreak, canClaimBonus } });
+        // The free bet the game screen may offer. Zero and null once expired,
+        // so the screen never shows a free bet the bet route would refuse.
+        const freeBetKobo = liveFreeBetKobo(liveUserDoc);
+        res.json({ success: true, data: { ...response, balance: currentBalance / 100, freeBetBalance: freeBetKobo / 100, freeBetExpiresAt: freeBetKobo > 0 ? liveUserDoc.freeBetExpiresAt : null, colorHistory: history.map(r => r.winner), playStreak: profileMeta.playStreak, canClaimBonus } });
     } catch (e) {
         console.error("Game-state error:", e);
         res.status(500).json({ success: false });
@@ -1969,6 +1979,10 @@ app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
 app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, verifyToken, validate(schemas.bet), async (req, res) => {
     const { color, amount, idempotencyKey } = req.body;
     const kobo = Math.floor(amount * 100);
+    // Opt-in only: a free bet is never inferred. Anything but an explicit true
+    // is an ordinary bet from the cash balance, exactly as it was before free
+    // bets existed - so every app build that predates them is unaffected.
+    const useFreeBet = req.body.useFreeBet === true;
 
     // A round announced a moment ago may still be getting stored: the bet waits for it (a few hundred ms) instead of failing.
     if (roundSwitchPromise) {
@@ -1986,11 +2000,11 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
     if (idempotencyKey) {
         const existingTx = await Transaction.findOne({ userId: req.user.uid, idempotencyKey, type: 'bet' });
         if (existingTx) {
-            if (existingTx.amount !== -kobo || existingTx.userColor !== color) {
+            if (existingTx.amount !== -kobo || existingTx.userColor !== color || Boolean(existingTx.isFreeBet) !== useFreeBet) {
                 return res.status(409).json({ success: false, error: "Idempotency conflict: transaction parameters do not match original request" });
             }
             const user = await User.findOne({ userId: req.user.uid });
-            return res.json({ success: true, data: { balance: (user?.balance || 0) / 100 }, replayed: true });
+            return res.json({ success: true, data: { balance: (user?.balance || 0) / 100, freeBetBalance: liveFreeBetKobo(user) / 100 }, replayed: true });
         }
     }
 
@@ -2002,6 +2016,7 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
     const session = await mongoose.startSession();
     try {
         let bal = 0; let betObj = null; let actualRoundId = targetRoundId;
+        let freeBetBal = 0;
         let betNotification = null;
         await session.withTransaction(async () => {
             // Secondary check within transaction scope for concurrent requests
@@ -2010,6 +2025,7 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
                 if (existingInTx) {
                     const u = await User.findOne({ userId: req.user.uid }).session(session);
                     bal = u.balance;
+                    freeBetBal = liveFreeBetKobo(u);
                     actualRoundId = existingInTx.roundId;
                     return;
                 }
@@ -2027,13 +2043,29 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
             }
             actualRoundId = activeRound.roundId;
 
-            const user = await User.findOneAndUpdate(
-                { userId: req.user.uid, balance: { $gte: kobo } },
-                { $inc: { balance: -kobo, "stats.totalBets": 1 } },
-                { session, new: true }
-            );
-            if (!user) throw new Error("Insufficient funds");
+            let user;
+            if (useFreeBet) {
+                // Funded from the referral free bet; the cash balance is not
+                // touched. The expiry is part of the update filter itself, so an
+                // expired free bet can never be staked: a stale app, a replayed
+                // request and a phone with its clock wound back all fail here the
+                // same way, with no window between a check and the debit.
+                user = await User.findOneAndUpdate(
+                    { userId: req.user.uid, freeBetBalance: { $gte: kobo }, freeBetExpiresAt: { $gt: new Date() } },
+                    { $inc: { freeBetBalance: -kobo, "stats.totalBets": 1 } },
+                    { session, new: true }
+                );
+                if (!user) throw new Error("Your free bet has expired or is less than this stake");
+            } else {
+                user = await User.findOneAndUpdate(
+                    { userId: req.user.uid, balance: { $gte: kobo } },
+                    { $inc: { balance: -kobo, "stats.totalBets": 1 } },
+                    { session, new: true }
+                );
+                if (!user) throw new Error("Insufficient funds");
+            }
             bal = user.balance;
+            freeBetBal = liveFreeBetKobo(user);
             // name is the display name off the verified ID token, set when the
             // player chose a username at sign-up. It is a signed claim, not
             // something the request body can set, so it is safe to show to other
@@ -2049,6 +2081,10 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
                 status: 'pending',
                 roundId: actualRoundId,
                 userColor: color,
+                // amount still records the stake for a free bet, so the replay
+                // check above compares like with like; isFreeBet says no cash
+                // left the balance, which is why balanceAfter is unchanged.
+                isFreeBet: useFreeBet,
                 // Only store a key when the app sent one. Writing an explicit null collided on the old
                 // global unique index that still exists on the live database, so only the first keyless
                 // bet ever succeeded and every later one failed with E11000.
@@ -2060,6 +2096,8 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
                 roundId: actualRoundId,
                 color,
                 amount: kobo,
+                // Read by settlement: a winning free bet pays the winnings only.
+                isFreeBet: useFreeBet,
                 transactionId: tx[0]._id
             }], { session });
             betObj = b[0];
@@ -2071,7 +2109,7 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
             betNotification = {
                 uid: req.user.uid,
                 title: 'Bet Placed',
-                body: `Your bet of ₦${amount.toLocaleString()} on ${color} has been placed.`,
+                body: `Your ${useFreeBet ? 'free bet' : 'bet'} of ₦${amount.toLocaleString()} on ${color} has been placed.`,
                 type: 'bet',
                 route: '/bet_history',
                 metadata: { roundId: actualRoundId, color, amount },
@@ -2111,16 +2149,18 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
             return;
         }
 
-        res.json({ success: true, data: { balance: bal / 100 } });
+        // freeBetBalance is reported live (zero once expired) so the app can
+        // update its free-bet display from this response alone.
+        res.json({ success: true, data: { balance: bal / 100, freeBetBalance: freeBetBal / 100 } });
     } catch (e) {
         if (e.code === 11000 && idempotencyKey) {
             const existingTx = await Transaction.findOne({ userId: req.user.uid, idempotencyKey, type: 'bet' });
             if (existingTx) {
-                if (existingTx.amount !== -kobo || existingTx.userColor !== color) {
+                if (existingTx.amount !== -kobo || existingTx.userColor !== color || Boolean(existingTx.isFreeBet) !== useFreeBet) {
                     return res.status(409).json({ success: false, error: "Idempotency conflict: transaction parameters do not match original request" });
                 }
                 const user = await User.findOne({ userId: req.user.uid });
-                return res.json({ success: true, data: { balance: (user?.balance || 0) / 100 }, replayed: true });
+                return res.json({ success: true, data: { balance: (user?.balance || 0) / 100, freeBetBalance: liveFreeBetKobo(user) / 100 }, replayed: true });
             }
         }
         res.status(400).json({ success: false, error: e.message });

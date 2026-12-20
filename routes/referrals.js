@@ -5,6 +5,7 @@ const rateLimit = require('express-rate-limit');
 const { User, ReferralHistory, ReferralTransaction, Config } = require('../models');
 const { createNotification } = require('../utils/notificationHelper');
 const { generateReferralCode } = require('../utils/referralHelper');
+const { liveFreeBetKobo } = require('../utils/freeBet');
 
 // Where a shared referral link points. This used to be https://colorpool.app,
 // a domain nobody owns - DNS has no record for it, so every link a player had
@@ -150,12 +151,10 @@ router.get('/stats', verifyToken, async (req, res) => {
             }
             : { wasReferred: false };
 
-        // Reported as zero once expired, so the app never offers a free bet the
-        // server would refuse. Decided on the server's clock rather than the
-        // phone's, which the player can set to anything.
-        const freeBetLive = user.freeBetBalance > 0
-            && user.freeBetExpiresAt instanceof Date
-            && user.freeBetExpiresAt.getTime() > Date.now();
+        // Zero and null once expired, so the app never offers a free bet the
+        // server would refuse. Same rule as the game screen and the bet
+        // response: utils/freeBet.js, on the server's clock.
+        const freeBetKobo = liveFreeBetKobo(user);
 
         res.json({
             success: true,
@@ -174,8 +173,8 @@ router.get('/stats', verifyToken, async (req, res) => {
                 // from before the free bet show "Move to Main Wallet" whenever
                 // this is above zero, and that button has to stay hidden.
                 referralWallet: user.referralWallet / 100,
-                freeBetBalance: freeBetLive ? user.freeBetBalance / 100 : 0,
-                freeBetExpiresAt: freeBetLive ? user.freeBetExpiresAt : null,
+                freeBetBalance: freeBetKobo / 100,
+                freeBetExpiresAt: freeBetKobo > 0 ? user.freeBetExpiresAt : null,
                 lifetimeRewards: user.totalReferralEarnings / 100,
                 pendingRewards: pendingRewardKobo / 100,
                 paidRewards: (user.totalReferralEarnings || 0) / 100,
