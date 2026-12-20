@@ -2000,7 +2000,12 @@ app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
                         stats: { totalBets: 0, totalWins: 0 }
                     }
                 },
-                { upsert: true, new: true, rawResult: true }
+                // includeResultMetadata, not rawResult: Mongoose 8 dropped rawResult
+                // and ignores it without a word, so lastErrorObject was always missing,
+                // this player never read as new, and no new player was ever given the
+                // Welcome Bonus the bonus screen promises. Of several racing first
+                // calls, only the one whose upsert inserted sees updatedExisting false.
+                { upsert: true, returnDocument: 'after', includeResultMetadata: true }
             );
 
             if (newUserDoc.lastErrorObject && newUserDoc.lastErrorObject.updatedExisting === false) {
