@@ -149,6 +149,21 @@ const userSchema = new mongoose.Schema({
   pendingReferralRewards: { type: Number, default: 0 },
   qualifiedReferralRewards: { type: Number, default: 0 },
 
+  // Free Bet Fields
+  //
+  // The referral reward is paid as a free bet, never as cash. freeBetBalance is
+  // spendable only as a stake (see POST /bet): a winning free bet pays the profit
+  // alone and the stake is consumed whatever the result, so this balance can never
+  // reach the main balance except as winnings. Kobo, like every other money field.
+  //
+  // freeBetExpiresAt is enforced inside the /bet update query rather than by a
+  // sweep job, so an expired balance is simply unspendable. Nothing scheduled can
+  // fail and leave it claimable.
+  freeBetBalance: { type: Number, default: 0 },       // KOBO, spendable now
+  freeBetExpiresAt: { type: Date, default: null },
+  totalFreeBetGranted: { type: Number, default: 0 },  // KOBO, lifetime
+  totalFreeBetWinnings: { type: Number, default: 0 }, // KOBO, lifetime
+
   // Bonus Fields
   bonusWallet: { type: Number, default: 0 },
   totalBonusEarned: { type: Number, default: 0 },
@@ -163,6 +178,11 @@ const betSchema = new mongoose.Schema({
   roundId: { type: String, index: true },
   color: String,
   amount: { type: Number, required: true }, // KOBO
+  // Funded from the player's freeBetBalance rather than their cash balance.
+  // Settlement pays (amount * multiplier) - amount for one of these, so the stake
+  // is never returned. No bet written before this field existed carries it, which
+  // is what makes the settlement branch it guards unreachable for historic bets.
+  isFreeBet: { type: Boolean, default: false },
   transactionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Transaction' },
   settled: { type: Boolean, default: false, index: true },
   result: { type: String, enum: ['WON', 'LOST', 'PENDING'], default: 'PENDING' },
@@ -181,6 +201,10 @@ const transactionSchema = new mongoose.Schema({
   type: { type: String, required: true, index: true },
   amount: { type: Number, required: true },
   payout: { type: Number, default: 0 }, // Added for easy history retrieval
+  // Set on a stake funded from freeBetBalance. amount still carries the stake, so
+  // the idempotency replay check in /bet keeps comparing like with like, but no
+  // cash left the main balance - balanceAfter is unchanged from before the bet.
+  isFreeBet: { type: Boolean, default: false },
   balanceAfter: { type: Number },
   description: { type: String },
   status: { type: String, enum: ['pending', 'success', 'failed'], default: 'success' },
@@ -224,6 +248,10 @@ const roundSchema = new mongoose.Schema({
   purplePool: { type: Number, default: 0 }, // KOBO
   bluePool: { type: Number, default: 0 }, // KOBO
   totalPayout: { type: Number, default: 0 }, // KOBO
+  // The share of totalPool that was staked with free bets. No cash came in for it,
+  // so house profit is totalPool - freeBetStake - totalPayout. The pool figures
+  // above stay as wagering volume, which is what the live pool display means.
+  freeBetStake: { type: Number, default: 0 }, // KOBO
   houseProfit: { type: Number, default: 0 }, // KOBO
   houseEdge: { type: Number, default: 0 }, // Percentage
   isForced: { type: Boolean, default: false },
