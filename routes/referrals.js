@@ -2,10 +2,12 @@ const express = require('express');
 const router = express.Router();
 const admin = require('firebase-admin');
 const rateLimit = require('express-rate-limit');
-const { User, ReferralHistory, ReferralTransaction, Config } = require('../models');
+const { User, ReferralHistory, ReferralTransaction } = require('../models');
 const { createNotification } = require('../utils/notificationHelper');
 const { generateReferralCode } = require('../utils/referralHelper');
 const { liveFreeBetKobo } = require('../utils/freeBet');
+const { referralsEnabled, referralRules, gameplayRequirement, buildShareMessage } = require('../utils/referralConfig');
+const { testUserFor } = require('../utils/testAuth');
 
 // Where a shared referral link points. This used to be https://colorpool.app,
 // a domain nobody owns - DNS has no record for it, so every link a player had
@@ -21,7 +23,14 @@ async function verifyToken(req, res, next) {
     try {
         const authHeader = req.headers.authorization;
         if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ success: false, error: 'Unauthorized' });
-        const decodedToken = await admin.auth().verifyIdToken(authHeader.split('Bearer ')[1]);
+        const token = authHeader.split('Bearer ')[1];
+        // Test runs only (utils/testAuth.js); null for every real token.
+        const testUser = testUserFor(token);
+        if (testUser) {
+            req.user = testUser;
+            return next();
+        }
+        const decodedToken = await admin.auth().verifyIdToken(token);
         req.user = decodedToken;
         next();
     } catch (error) { return res.status(401).json({ success: false, error: 'Invalid session' }); }
@@ -50,6 +59,14 @@ router.get('/check/:code', publicCheckLimiter, async (req, res) => {
         const code = (req.params.code || '').trim().toUpperCase();
         if (!code) return res.json({ success: true, data: { valid: false } });
 
+        // While the programme is switched off (referral_enabled) a code would not
+        // be applied at sign-up, so none is offered as valid. referralsEnabled
+        // lets an app say why, rather than telling the player the code is wrong;
+        // older apps read only "valid".
+        if (!(await referralsEnabled())) {
+            return res.json({ success: true, data: { valid: false, referralsEnabled: false } });
+        }
+
         // read('primary'), not the connection default. This answer gates whether
         // an account can be created with a code attached, and a code minted
         // seconds ago has not necessarily reached a secondary yet. Answering "no"
@@ -57,7 +74,7 @@ router.get('/check/:code', publicCheckLimiter, async (req, res) => {
         const exists = await User.exists({ referralCode: code }).read('primary');
         // 200 either way. An unknown code is a normal answer to this question,
         // not a failure, and the client wants one response shape.
-        res.json({ success: true, data: { valid: Boolean(exists) } });
+        res.json({ success: true, data: { valid: Boolean(exists), referralsEnabled: true } });
     } catch (error) {
         res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
@@ -69,6 +86,11 @@ router.post('/validate', verifyToken, async (req, res) => {
     try {
         const { code } = req.body;
         if (!code) return res.status(400).json({ success: false, error: 'Referral code is required' });
+
+        // Same rule as /check: while the programme is off a code would not be applied.
+        if (!(await referralsEnabled())) {
+            return res.status(409).json({ success: false, error: 'Referral codes are not being accepted right now.' });
+        }
 
         // Same reason as /check: a freshly minted code must resolve here too.
         const referrer = await User.findOne({ referralCode: code.toUpperCase() }).read('primary');
@@ -125,11 +147,11 @@ router.get('/stats', verifyToken, async (req, res) => {
             }
         }
 
-        const rewardConfig = await Config.findOne({ key: 'referral_reward_amount' });
-        const standardReward = rewardConfig ? rewardConfig.value : 100000;
-
-        const gameplayConfig = await Config.findOne({ key: 'min_gameplay_requirement' });
-        const requiredGameplay = gameplayConfig ? gameplayConfig.value : 500000;
+        // Every rule this screen and the invitation state, read the way settlement
+        // and deposit crediting read them (utils/referralConfig.js).
+        const rules = await referralRules();
+        const standardReward = rules.rewardKobo;
+        const requiredGameplay = rules.gameplayKobo;
 
         // Pending rewards: Referrals that have not been paid yet
         const referrals = await ReferralHistory.find({ referrerId: req.user.uid });
@@ -144,6 +166,10 @@ router.get('/stats', verifyToken, async (req, res) => {
             ? {
                 wasReferred: true,
                 status: ownReferral.status,
+                // Deposits count in total toward the requirement (see
+                // creditSuccessfulDeposit), so the running total is the progress.
+                deposited: (user.totalDeposited || 0) / 100,
+                requiredDeposit: rules.depositKobo / 100,
                 wagerVolume: ownReferral.wagerVolume / 100,
                 requiredGameplay: requiredGameplay / 100,
                 qualified: ownReferral.qualified,
@@ -156,15 +182,27 @@ router.get('/stats', verifyToken, async (req, res) => {
         // response: utils/freeBet.js, on the server's clock.
         const freeBetKobo = liveFreeBetKobo(user);
 
+        // Built only from a code that exists. Interpolating a missing one is what
+        // produced "?ref=undefined"; an empty string tells the app there is
+        // nothing shareable yet, which it can act on.
+        const referralLink = referralCode
+            ? `${REFERRAL_LINK_BASE}?ref=${encodeURIComponent(referralCode)}`
+            : '';
+
         res.json({
             success: true,
             data: {
                 referralCode: referralCode || '',
-                // Built only from a code that exists. Interpolating a missing
-                // one is what produced "?ref=undefined"; an empty string tells
-                // the app there is nothing shareable yet, which it can act on.
-                referralLink: referralCode
-                    ? `${REFERRAL_LINK_BASE}?ref=${encodeURIComponent(referralCode)}`
+                referralLink,
+                // false while referral_enabled is off: codes are not accepted at
+                // sign-up and no free bets are granted, so the app should invite
+                // nobody. Free bets already held stay usable.
+                referralsEnabled: rules.enabled,
+                // The invitation to send, stating the rules in force, the deposit
+                // included. Empty when there is nothing to share: no code yet, or
+                // the programme is off. Apps from before this build their own text.
+                shareMessage: rules.enabled && referralLink
+                    ? buildShareMessage(rules, referralLink, referralCode)
                     : '',
                 totalReferrals: user.totalReferrals,
                 pendingReferrals: user.pendingReferrals,
@@ -180,6 +218,8 @@ router.get('/stats', verifyToken, async (req, res) => {
                 paidRewards: (user.totalReferralEarnings || 0) / 100,
                 rewardPerSide: standardReward / 100,
                 requiredGameplay: requiredGameplay / 100,
+                requiredDeposit: rules.depositKobo / 100,
+                freeBetExpiryDays: rules.expiryDays,
                 myProgress
             }
         });
@@ -194,8 +234,7 @@ router.get('/history', verifyToken, async (req, res) => {
     try {
         const history = await ReferralHistory.find({ referrerId: req.user.uid }).sort({ createdAt: -1 });
 
-        const gameplayConfig = await Config.findOne({ key: 'min_gameplay_requirement' });
-        const requiredGameplay = gameplayConfig ? gameplayConfig.value : 500000;
+        const requiredGameplay = await gameplayRequirement();
 
         res.json({
             success: true,

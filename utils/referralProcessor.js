@@ -1,5 +1,6 @@
 const { User, ReferralHistory, ReferralTransaction, Config } = require('../models');
 const { createNotification } = require('./notificationHelper');
+const { referralRewardKobo } = require('./referralConfig');
 const mongoose = require('mongoose');
 
 /**
@@ -51,9 +52,12 @@ const processReferralReward = async (io, referredUserId, providedSession = null,
 
             if (!referral) return;
 
-            // 2. Fetch reward amount from config
-            const rewardConfig = await Config.findOne({ key: 'referral_reward_amount' }).session(sess);
-            const rewardAmount = rewardConfig ? rewardConfig.value : 100000; // Default ₦1,000
+            // 2. The reward, read by the same rule as the invitation and the
+            // referral screen (utils/referralConfig.js), so a player is granted
+            // what they were told. A setting typed by hand that is not a usable
+            // amount falls back to the default there too, instead of failing the
+            // grant here and leaving it pending.
+            const rewardAmount = await referralRewardKobo(sess);
 
             // How long the free bet stays usable. Enforced by the /bet update
             // query rather than a sweep job, so an expired free bet simply cannot

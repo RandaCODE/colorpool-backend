@@ -26,6 +26,7 @@ const { User, Bet, Transaction, GlobalState, Round, ActiveRound, MasterControl, 
 const { createNotification } = require("./utils/notificationHelper");
 const { generateReferralCode } = require("./utils/referralHelper");
 const { processReferralReward } = require("./utils/referralProcessor");
+const { referralsEnabled, referralRules, gameplayRequirement } = require("./utils/referralConfig");
 const { liveFreeBetKobo } = require("./utils/freeBet");
 const { awardBonus } = require("./utils/bonusProcessor");
 const { updateBonusProgress, checkWithdrawalEligibility } = require("./utils/conversionProcessor");
@@ -1478,39 +1479,17 @@ async function finalizeRound(override = null) {
                 const referral = bet.isFreeBet ? null : await ReferralHistory.findOne({ referredUserId: bet.userId, status: 'FIRST_DEPOSIT_COMPLETED' }).session(session);
                 if (referral) {
                     referral.wagerVolume += bet.amount;
-                    const gameplayConfig = await Config.findOne({ key: 'min_gameplay_requirement' }).session(session);
-                    const requiredGameplay = gameplayConfig ? gameplayConfig.value : 500000;
+                    // Read by the same rule as deposit crediting and the referral
+                    // screen, so a setting typed by hand is understood the same way
+                    // in all three (utils/referralConfig.js).
+                    const requiredGameplay = await gameplayRequirement(session);
 
-                    if (referral.wagerVolume >= requiredGameplay) {
-                        referral.status = 'QUALIFIED';
-                        referral.qualified = true;
-                        referral.rewardPending = true;
-
-                        // Update User Referral Status
-                        await User.findOneAndUpdate(
-                            { userId: referral.referrerId },
-                            { $inc: { qualifiedReferrals: 1, pendingReferrals: -1 } }
-                        ).session(session);
-
-                        await referral.save({ session });
-
-                        // Phase 3: grant both free bets in this same transaction. Their
-                        // notifications join this round's queue, so nobody hears about a
-                        // free bet before it is committed. Only if the grant could not be
-                        // made is the referrer told instead that the reward is pending.
-                        const rewardGranted = await processReferralReward(io, bet.userId, session, pendingNotifications);
-                        if (!rewardGranted) {
-                            pendingNotifications.push({
-                                uid: referral.referrerId,
-                                title: 'Referral Qualified 👥',
-                                body: 'Your referred user has completed all qualification requirements. Your referral reward is now pending release.',
-                                type: 'referral',
-                                priority: 'high',
-                                category: 'social',
-                                icon: 'verified',
-                                idempotencyKey: `ref_qualified_${bet.userId}`
-                            });
-                        }
+                    // Phase 3: qualify and grant both free bets in this same transaction
+                    // (qualifyReferral). While the programme is switched off
+                    // (referral_enabled), the progress above still counts but nobody
+                    // qualifies; the first cash bet after it is back on completes it.
+                    if (referral.wagerVolume >= requiredGameplay && await referralsEnabled(session)) {
+                        await qualifyReferral(referral, session, pendingNotifications);
                     } else {
                         await referral.save({ session });
                     }
@@ -1894,6 +1873,25 @@ if (process.env.NODE_ENV === 'test' && process.env.ALLOW_TEST_HOOKS === 'true') 
         }
         res.json({ success: true, game });
     });
+
+    // Credits a deposit through creditSuccessfulDeposit, exactly as a payment
+    // verified with Paystack is credited, without Paystack. Refuses anything but
+    // colorpool_test on this machine, on top of the test-hook guard around it.
+    app.post('/test/credit-deposit', async (req, res) => {
+        if (mongoose.connection.name !== 'colorpool_test' || !['127.0.0.1', 'localhost'].includes(mongoose.connection.host)) {
+            return res.status(403).json({ success: false, error: 'Only against colorpool_test on localhost' });
+        }
+        const { userId, amount, reference } = req.body || {};
+        if (typeof userId !== 'string' || !userId || !Number.isSafeInteger(amount) || amount <= 0 || typeof reference !== 'string' || !reference) {
+            return res.status(400).json({ success: false, error: 'userId, amount (kobo) and reference are required' });
+        }
+        try {
+            const balance = await creditSuccessfulDeposit({ reference, userId, amount });
+            res.json({ success: true, data: { balance } });
+        } catch (e) {
+            res.status(e.statusCode || 500).json({ success: false, error: e.message });
+        }
+    });
 }
 
 app.get('/health', (req, res) => {
@@ -1932,40 +1930,61 @@ app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
             let referredBy = null;
 
             const refCode = req.query.ref || (req.body && req.body.ref);
-            if (refCode) {
+            // While the referral programme is switched off (referral_enabled) a code
+            // is simply not applied: the player signs up as normal, and nobody is
+            // told a referral has started. /referral/check says the same up front.
+            if (refCode && await referralsEnabled()) {
                 // read('primary'): this is the lookup that decides who gets
                 // credited. A code minted moments ago may not have reached a
                 // secondary, and a miss here is silent - the new player is
                 // attributed to nobody and the inviter never learns why.
                 const referrer = await User.findOne({ referralCode: refCode.toUpperCase() }).select('userId').lean().read('primary');
                 if (referrer && referrer.userId !== userId) {
-                    referredBy = referrer.userId;
+                    // The history row comes first. referredUserId is unique, so when
+                    // the app's first calls race for the same new player only one can
+                    // create it, and only that one counts the referral and tells the
+                    // inviter. Counting first used to count the player once per
+                    // racing call, and fail the others.
+                    let attached = false;
+                    try {
+                        await ReferralHistory.create({
+                            referrerId: referrer.userId,
+                            referredUserId: userId,
+                            // The chosen username, not the email prefix: this is the
+                            // name the referrer sees in their invite list, and it is
+                            // a signed claim on the verified token, not request body.
+                            referredUsername: req.user.name || req.user.email?.split('@')[0] || 'User',
+                            status: 'REGISTERED'
+                        });
+                        attached = true;
+                    } catch (attachErr) {
+                        if (attachErr.code !== 11000) throw attachErr;
+                    }
 
-                    await User.findOneAndUpdate(
-                        { userId: referrer.userId },
-                        { $inc: { totalReferrals: 1, pendingReferrals: 1 } }
-                    );
+                    if (attached) {
+                        referredBy = referrer.userId;
 
-                    await ReferralHistory.create({
-                        referrerId: referrer.userId,
-                        referredUserId: userId,
-                        // The chosen username, not the email prefix: this is the
-                        // name the referrer sees in their invite list, and it is
-                        // a signed claim on the verified token, not request body.
-                        referredUsername: req.user.name || req.user.email?.split('@')[0] || 'User',
-                        status: 'REGISTERED'
-                    });
+                        await User.findOneAndUpdate(
+                            { userId: referrer.userId },
+                            { $inc: { totalReferrals: 1, pendingReferrals: 1 } }
+                        );
 
-                    createNotification(io, {
-                        uid: referrer.userId,
-                        title: 'New Referral Joined 👥',
-                        body: 'A new user has registered using your referral code. They need to complete the qualification requirements before your referral reward becomes available.',
-                        type: 'referral',
-                        priority: 'normal',
-                        category: 'social',
-                        icon: 'person_add',
-                        idempotencyKey: `ref_join_${userId}`
-                    });
+                        createNotification(io, {
+                            uid: referrer.userId,
+                            title: 'New Referral Joined 👥',
+                            body: 'A new user has registered using your referral code. They need to complete the qualification requirements before your referral reward becomes available.',
+                            type: 'referral',
+                            priority: 'normal',
+                            category: 'social',
+                            icon: 'person_add',
+                            idempotencyKey: `ref_join_${userId}`
+                        });
+                    } else {
+                        // Another call attached this player already, counted them and
+                        // told the inviter. Record the inviter that call chose.
+                        const existingReferral = await ReferralHistory.findOne({ referredUserId: userId }).select('referrerId').lean().read('primary');
+                        referredBy = existingReferral ? existingReferral.referrerId : null;
+                    }
                 }
             }
 
@@ -2234,14 +2253,55 @@ app.post('/initialize-payment', checkFinancialReadiness, strictLimiter, verifyTo
 });
 
 // =======================
+// REFERRAL QUALIFICATION (shared by settlement and deposit crediting)
+// =======================
+// For a referral that has met every requirement, inside the caller's
+// transaction: marks it qualified, moves it from the referrer's pending count to
+// their qualified count, and grants both free bets. The notifications go into
+// the caller's post-commit queue, so nobody hears about a free bet before it is
+// committed. Only if the grant could not be made is the referrer told instead
+// that the reward is pending. Callers check referral_enabled first.
+async function qualifyReferral(referral, session, notificationQueue) {
+    referral.status = 'QUALIFIED';
+    referral.qualified = true;
+    referral.rewardPending = true;
+
+    await User.findOneAndUpdate(
+        { userId: referral.referrerId },
+        { $inc: { qualifiedReferrals: 1, pendingReferrals: -1 } }
+    ).session(session);
+
+    await referral.save({ session });
+
+    const granted = await processReferralReward(io, referral.referredUserId, session, notificationQueue);
+    if (!granted) {
+        notificationQueue.push({
+            uid: referral.referrerId,
+            title: 'Referral Qualified 👥',
+            body: 'Your referred user has completed all qualification requirements. Your referral reward is now pending release.',
+            type: 'referral',
+            priority: 'high',
+            category: 'social',
+            icon: 'verified',
+            idempotencyKey: `ref_qualified_${referral.referredUserId}`
+        });
+    }
+    return granted;
+}
+
+// =======================
 // DEPOSIT CREDITING (shared by /verify-payment and the Paystack webhook)
 // Idempotent: a payment reference can only ever be credited once.
 // =======================
 async function creditSuccessfulDeposit({ reference, userId, amount }) {
     const session = await mongoose.startSession();
     let bal = 0;
+    // Sent only once the deposit is committed, so nobody is told about money, or
+    // a free bet, that a rolled-back transaction never gave them.
+    const postCommit = [];
     try {
         await session.withTransaction(async () => {
+                    postCommit.length = 0; // a retried transaction starts again from the top
                     const existing = await Transaction.findOne({ reference }).session(session);
                     if (existing) {
                         if (existing.type !== 'deposit' || existing.userId !== userId) {
@@ -2266,31 +2326,29 @@ async function creditSuccessfulDeposit({ reference, userId, amount }) {
                         throw missing;
                     }
 
-                    // Preserve existing first-deposit bonus and referral qualification rules.
+                    // The first-deposit bonus belongs to the first deposit alone.
                     if (user.totalDeposited === 0) {
                         await awardBonus(io, userId, 'FIRST_DEPOSIT_BONUS', session, null, { depositAmount: amount });
+                    }
 
-                        const depositConfig = await Config.findOne({ key: 'min_referral_deposit' }).session(session);
-                        const minDeposit = depositConfig ? depositConfig.value : 500000;
-                        if (amount >= minDeposit) {
-                            const referral = await ReferralHistory.findOne({ referredUserId: userId, status: 'REGISTERED' }).session(session);
-                            if (referral) {
-                                referral.status = 'FIRST_DEPOSIT_COMPLETED';
+                    // Referral deposit requirement: every deposit counts toward the total.
+                    // It used to be checked on the first deposit only, and that one deposit
+                    // had to reach the minimum by itself, so a friend who started with
+                    // N2,000 could never qualify however much they deposited afterwards,
+                    // and nothing told them or the person who invited them.
+                    const referral = await ReferralHistory.findOne({ referredUserId: userId, status: 'REGISTERED' }).session(session);
+                    if (referral) {
+                        const rules = await referralRules(session);
+                        if ((user.totalDeposited || 0) + amount >= rules.depositKobo) {
+                            referral.status = 'FIRST_DEPOSIT_COMPLETED';
+                            // Bets count only once the deposit requirement is met, so this
+                            // holds only when the gameplay requirement is zero. While the
+                            // programme is switched off the referral waits here, and the
+                            // first cash bet after it is back on completes it.
+                            if (referral.wagerVolume >= rules.gameplayKobo && rules.enabled) {
+                                await qualifyReferral(referral, session, postCommit);
+                            } else {
                                 await referral.save({ session });
-                                const gameplayConfig = await Config.findOne({ key: 'min_gameplay_requirement' }).session(session);
-                                const requiredGameplay = gameplayConfig ? gameplayConfig.value : 500000;
-                                if (referral.wagerVolume >= requiredGameplay) {
-                                    referral.status = 'QUALIFIED';
-                                    referral.qualified = true;
-                                    referral.rewardPending = true;
-                                    await referral.save({ session });
-                                    await User.findOneAndUpdate(
-                                        { userId: referral.referrerId },
-                                        { $inc: { qualifiedReferrals: 1, pendingReferrals: -1 } },
-                                        { session }
-                                    );
-                                    await processReferralReward(io, userId, session);
-                                }
                             }
                         }
                     }
@@ -2311,7 +2369,7 @@ async function creditSuccessfulDeposit({ reference, userId, amount }) {
                         reference
                     }], { session });
 
-                    createNotification(io, {
+                    postCommit.push({
                         uid: userId,
                         title: 'Deposit Successful',
                         body: `₦${(amount / 100).toLocaleString()} has been credited to your wallet.`,
@@ -2324,6 +2382,9 @@ async function creditSuccessfulDeposit({ reference, userId, amount }) {
                         idempotencyKey: `dep_success_${reference}`
                     });
         });
+        // Committed: the deposit message, and those for any referral free bets this
+        // deposit completed, can go out now.
+        for (const n of postCommit) createNotification(io, n);
         adminIo.emit('stats_update');
         return bal;
     } finally {
@@ -2969,12 +3030,12 @@ app.get('/admin/round-history', verifyAdmin, async (req, res) => {
 // Admin Configuration Initializer
 async function initConfig() {
     const defaultConfig = [
-        { key: 'referral_enabled', value: true, description: 'Master switch for referral system' },
-        { key: 'referral_reward_amount', value: 100000, description: 'Reward amount in Kobo (e.g. 100000 = ₦1000)' },
-        { key: 'min_deposit_for_referral', value: 200000, description: 'Minimum deposit required for qualification (Kobo)' },
-        { key: 'referral_qualification_enabled', value: true, description: 'Whether users need to deposit to qualify' },
-        { key: 'min_referral_deposit', value: 500000, description: 'Minimum first deposit for referral qualification (₦5000)' },
-        { key: 'min_gameplay_requirement', value: 500000, description: 'Minimum gameplay volume for referral qualification (₦5000)' },
+        // Referral programme. Read through utils/referralConfig.js, which falls back
+        // to these same values if a key is missing.
+        { key: 'referral_enabled', value: true, description: 'Referral programme on/off. Off: codes are not accepted at sign-up and no free bets are granted. Progress already made keeps counting, and a referral completed while it is off is granted with the first cash bet after it is back on. Free bets already granted stay usable.' },
+        { key: 'referral_reward_amount', value: 100000, description: 'Free bet each side receives when a referral qualifies, in Kobo (100000 = ₦1,000)' },
+        { key: 'min_referral_deposit', value: 500000, description: 'What a referred player must deposit in total to qualify, in Kobo. Every deposit counts, not just the first (500000 = ₦5,000)' },
+        { key: 'min_gameplay_requirement', value: 500000, description: 'What a referred player must then stake, in Kobo. Bets count once the deposit requirement is met; free bets never count (500000 = ₦5,000)' },
 
         // Referral free bet. Read by utils/referralProcessor.js when a reward is
         // granted; falls back to 7 there too, so a missing key is never fatal.
@@ -2994,16 +3055,24 @@ async function initConfig() {
         { key: 'welcome_bonus_wagering_multiplier', value: 3, description: 'Wagering requirement multiplier for Welcome Bonus' },
         { key: 'welcome_bonus_min_rounds', value: 5, description: 'Minimum rounds required for Welcome Bonus' },
         { key: 'first_deposit_bonus_wagering_multiplier', value: 5, description: 'Wagering requirement multiplier for First Deposit Bonus' },
-        { key: 'first_deposit_bonus_min_rounds', value: 10, description: 'Minimum rounds required for First Deposit Bonus' },
-        { key: 'referral_reward_wagering_multiplier', value: 0, description: 'Wagering requirement multiplier for Referral Rewards' }
+        { key: 'first_deposit_bonus_min_rounds', value: 10, description: 'Minimum rounds required for First Deposit Bonus' }
     ];
+
+    // Settings no code reads any more. Left in the database they look like
+    // switches that work: min_deposit_for_referral said N2,000 while the rule in
+    // force, min_referral_deposit, was N5,000, and settings are edited by hand.
+    // referral_reward_wagering_multiplier belonged to the cash reward the free bet
+    // replaced; referral_qualification_enabled was never read at all.
+    const retiredConfigKeys = ['min_deposit_for_referral', 'referral_qualification_enabled', 'referral_reward_wagering_multiplier'];
 
     await Promise.all(defaultConfig.map(async (conf) => {
         try {
             console.log(`[STARTUP] Initializing config key: ${conf.key}...`);
             await Config.findOneAndUpdate(
                 { key: conf.key },
-                { $setOnInsert: conf },
+                // The value only when the key is new, so a setting someone changed is
+                // never put back. The description always follows what the code does.
+                { $setOnInsert: { key: conf.key, value: conf.value }, $set: { description: conf.description } },
                 { upsert: true }
             );
             console.log(`✅ [STARTUP] Config key initialized: ${conf.key}`);
@@ -3022,6 +3091,11 @@ async function initConfig() {
             }
         }
     }));
+
+    const retired = await Config.deleteMany({ key: { $in: retiredConfigKeys } });
+    if (retired.deletedCount > 0) {
+        console.log(`[STARTUP] Removed ${retired.deletedCount} retired config key(s) that nothing reads: ${retiredConfigKeys.join(', ')}`);
+    }
 }
 
 app.use((err, req, res, next) => {

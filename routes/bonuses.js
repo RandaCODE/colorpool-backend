@@ -4,13 +4,21 @@ const admin = require('firebase-admin');
 const { User, Bonus, ReferralHistory, ReferralTransaction, Config, Campaign } = require('../models');
 const { checkEligibility, claimCampaignReward } = require('../utils/campaignProcessor');
 const { convertBonusToMain, checkWithdrawalEligibility } = require('../utils/conversionProcessor');
+const { testUserFor } = require('../utils/testAuth');
 
 // Middleware to verify Firebase token
 async function verifyToken(req, res, next) {
     try {
         const authHeader = req.headers.authorization;
         if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ success: false, error: 'Unauthorized' });
-        const decodedToken = await admin.auth().verifyIdToken(authHeader.split('Bearer ')[1]);
+        const token = authHeader.split('Bearer ')[1];
+        // Test runs only (utils/testAuth.js); null for every real token.
+        const testUser = testUserFor(token);
+        if (testUser) {
+            req.user = testUser;
+            return next();
+        }
+        const decodedToken = await admin.auth().verifyIdToken(token);
         req.user = decodedToken;
         next();
     } catch (error) { return res.status(401).json({ success: false, error: 'Invalid session' }); }
@@ -195,16 +203,28 @@ router.get('/history', verifyToken, async (req, res) => {
                 convertedAt: h.convertedAt,
                 transactionReference: h.transactionReference || h.conversionReference
             })),
-            ...refRewards.map(r => ({
-                id: r._id,
-                bonusType: 'REFERRAL_REWARD',
-                title: 'Referral Reward',
-                amount: r.amount / 100,
-                status: 'CLAIMED',
-                claimedAt: r.paidAt || r.createdAt,
-                transactionReference: `REF-${r._id.toString().substr(-6).toUpperCase()}`,
-                description: `Referral reward for ${r.referredUsername || 'a user'}`
-            }))
+            ...refRewards.map(r => {
+                // Referral rewards are free bets now (utils/referralProcessor.js),
+                // recorded as 'Referral Free Bet' for the inviter and 'Welcome Free
+                // Bet' for the player invited. Calling them "Referral Reward" read as
+                // cash in the balance. Older rows keep the old wording.
+                const reason = r.reason || '';
+                const freeBet = /free bet/i.test(reason);
+                return {
+                    id: r._id,
+                    bonusType: 'REFERRAL_REWARD',
+                    title: freeBet ? reason : 'Referral Reward',
+                    amount: r.amount / 100,
+                    status: 'CLAIMED',
+                    claimedAt: r.paidAt || r.createdAt,
+                    transactionReference: `REF-${r._id.toString().substr(-6).toUpperCase()}`,
+                    description: reason === 'Welcome Free Bet'
+                        ? 'Free bet for joining with a referral code'
+                        : freeBet
+                            ? `Free bet for inviting ${r.referredUsername || 'a friend'}`
+                            : `Referral reward for ${r.referredUsername || 'a user'}`
+                };
+            })
         ];
 
         // Sort unified history by date descending
