@@ -29,7 +29,7 @@ const { processReferralReward } = require("./utils/referralProcessor");
 const { referralsEnabled, referralRules, gameplayRequirement } = require("./utils/referralConfig");
 const { liveFreeBetKobo } = require("./utils/freeBet");
 const { awardBonus } = require("./utils/bonusProcessor");
-const { updateBonusProgress, checkWithdrawalEligibility } = require("./utils/conversionProcessor");
+const { updateBonusProgressForRound, checkWithdrawalEligibility } = require("./utils/conversionProcessor");
 
 // Force stable DNS for MongoDB Atlas
 dns.setServers(['8.8.8.8', '8.8.4.4']);
@@ -201,6 +201,40 @@ let historicalRoundCache = { data: null, timestamp: 0, generation: 0 };
 let historyGeneration = 0;
 const ROUND_CACHE_TTL = 1500;
 
+// Every player sees the same live round and the same top wins, so each instance
+// answers those from one recent copy instead of querying for every player.
+// Requests that arrive while a copy is being read share that one read.
+const publicReadCache = new Map(); // key -> { at, value, pending }
+function cachedPublicRead(key, ttlMs, load) {
+    const entry = publicReadCache.get(key);
+    if (entry && entry.value !== undefined && Date.now() - entry.at < ttlMs) return Promise.resolve(entry.value);
+    if (entry && entry.pending) return entry.pending;
+    const pending = load().then(value => {
+        publicReadCache.set(key, { at: Date.now(), value, pending: null });
+        return value;
+    }, err => {
+        publicReadCache.delete(key);
+        throw err;
+    });
+    publicReadCache.set(key, { at: entry ? entry.at : 0, value: entry ? entry.value : undefined, pending });
+    if (publicReadCache.size > 50) {
+        for (const k of publicReadCache.keys()) {
+            if (publicReadCache.size <= 25) break;
+            if (k !== key) publicReadCache.delete(k);
+        }
+    }
+    return pending;
+}
+
+// Rejects if the promise has not settled within ms, and leaves no timer behind.
+function withTimeout(promise, ms, label) {
+    let timer;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + ' timeout')), ms); })
+    ]).finally(() => clearTimeout(timer));
+}
+
 const invalidationSub = createClient({ url: REDIS_URL });
 invalidationSub.on('error', (err) => console.error("❌ Invalidation Redis Error:", err));
 
@@ -212,6 +246,7 @@ async function broadcastInvalidation(type, roundId = null) {
     } else if (type === 'history') {
         historyGeneration++;
         historicalRoundCache = { data: null, timestamp: 0, generation: historyGeneration };
+        publicReadCache.delete('top-wins'); // a settled round may have a new top win
         try { await pubClient.publish('pool_invalidation_channel', JSON.stringify({ type: 'history' })); } catch (e) {}
     }
 }
@@ -489,6 +524,7 @@ async function initRedis() {
                 } else if (data.type === 'history') {
                     historyGeneration++;
                     historicalRoundCache = { data: null, timestamp: 0, generation: historyGeneration };
+                    publicReadCache.delete('top-wins');
                 } else if (data.type === 'profile' && data.userId) {
                     userProfileGenerations[data.userId] = (userProfileGenerations[data.userId] || 0) + 1;
                     delete userProfileCache[data.userId];
@@ -638,6 +674,13 @@ io.use(async (socket, next) => {
     try {
         const token = socket.handshake.auth?.token || socket.handshake.query?.token;
         if (!token) return next(new Error("Unauthorized: Missing authentication token"));
+        // The same test-only sign-in as verifyToken, so the tests can open game
+        // sockets. Never in production: the server refuses to start there with
+        // ALLOW_TEST_HOOKS set (top of this file), and this needs NODE_ENV=test.
+        if (process.env.NODE_ENV === 'test' && process.env.ALLOW_TEST_HOOKS === 'true' && typeof token === 'string' && token.startsWith('SYNTH_TOKEN_')) {
+            socket.userId = token.replace('SYNTH_TOKEN_', '');
+            return next();
+        }
         const decodedToken = await admin.auth().verifyIdToken(token);
         if (!decodedToken?.uid) return next(new Error("Unauthorized: Invalid token payload"));
         socket.userId = decodedToken.uid;
@@ -681,20 +724,58 @@ adminSupportIo.use(async (socket, next) => {
     } catch (error) { next(new Error("Unauthorized")); }
 });
 
+// Live bets reach players at most once a second. Sending every bet to every
+// player the moment it was placed was the heaviest load at busy times: 4,000
+// players and 6,000 bets in a round is 24 million messages a round. Game apps
+// from this release on say so when they connect (auth.feed = 2) and get one
+// bet_feed message a second with the latest few bets. Older installs keep the
+// new_bet message they understand, limited to the same few a second; their pool
+// totals come from game_update either way.
+const BET_FEED_ROOM = 'feed:v2';
+const LEGACY_FEED_ROOM = 'feed:legacy';
+const BET_FEED_MAX = 5;
+let betFeedLatest = []; // the latest bets placed through this instance since the last send, oldest first
+let betFeedCount = 0;
+let adminStatsDue = false;
+
+function queueBetForFeed(mapped) {
+    betFeedCount++;
+    betFeedLatest.push(mapped);
+    if (betFeedLatest.length > BET_FEED_MAX) betFeedLatest.shift();
+}
+
+function flushBetFeed() {
+    if (adminStatsDue) {
+        adminStatsDue = false;
+        adminIo.emit("stats_update");
+    }
+    if (!betFeedLatest.length) return;
+    const latest = betFeedLatest;
+    const count = betFeedCount;
+    betFeedLatest = [];
+    betFeedCount = 0;
+    // Newest first, with only what the feed shows.
+    io.to(BET_FEED_ROOM).emit("bet_feed", {
+        count,
+        bets: latest.slice().reverse().map(b => ({
+            id: b.id, userId: b.userId, username: b.username, roundId: b.roundId,
+            color: b.color, amount: b.amount, isFreeBet: b.isFreeBet === true, time: b.time
+        }))
+    });
+    for (const b of latest) io.to(LEGACY_FEED_ROOM).emit("new_bet", b);
+}
+setInterval(flushBetFeed, 1000).unref();
+
 io.on("connection", async (socket) => {
     if (socket.userId) socket.join(socket.userId);
+    socket.join(Number(socket.handshake.auth && socket.handshake.auth.feed) >= 2 ? BET_FEED_ROOM : LEGACY_FEED_ROOM);
     const response = await getGameResponse();
     socket.emit("game_update", response);
 
-    // Keep player presence authoritative for every connected game client.
-    io.emit("players_online", { playersOnline: io.sockets.sockets.size });
-
-    socket.on("disconnect", () => {
-        // Socket.IO removes the socket before this callback runs.
-        setTimeout(() => {
-            io.emit("players_online", { playersOnline: io.sockets.sockets.size });
-        }, 0);
-    });
+    // The player count travels in every game_update, once a second. It is no
+    // longer also broadcast to every player whenever anyone connects or leaves:
+    // with thousands online and phones reconnecting all the time, that was
+    // millions of messages a minute carrying the same number.
 
     // Initial admin presence for game app
     const adminSockets = await adminSupportIo.fetchSockets();
@@ -1162,6 +1243,62 @@ async function recoverOrInitializeActiveRound() {
     }
 }
 
+// Live pool totals. /bet adds each committed stake to the Redis hash
+// pools:{roundId}, so a read is one HGETALL however busy the round is. Before,
+// every read after every bet added up the round's bets again in MongoDB, several
+// times a second. A MongoDB count, taken at most every 5 seconds per round, is
+// kept as a floor in case an increment was lost (Redis restarted, or timed out
+// on a bet). Neither source can include a bet that was not committed, so each
+// colour shows the larger of the two. Without Redis the totals come from MongoDB
+// on every read, as before.
+const POOL_FLOOR_MS = 5000;
+const poolFloors = new Map(); // roundId -> { at, kobo, pending }
+
+async function mongoPoolTotalsKobo(roundId) {
+    const agg = await Bet.aggregate([
+        { $match: { roundId } },
+        { $group: { _id: { $toLower: "$color" }, total: { $sum: "$amount" } } }
+    ]).read('primary');
+    const kobo = { green: 0, purple: 0, blue: 0 };
+    for (const item of agg) {
+        if (item._id && kobo[item._id] !== undefined) kobo[item._id] = item.total;
+    }
+    return kobo;
+}
+
+function poolFloorKobo(roundId) {
+    let floor = poolFloors.get(roundId);
+    if (!floor) {
+        floor = { at: 0, kobo: null, pending: null };
+        poolFloors.set(roundId, floor);
+        for (const id of poolFloors.keys()) {
+            if (poolFloors.size <= 5) break;
+            if (id !== roundId) poolFloors.delete(id);
+        }
+    }
+    if (!floor.pending && Date.now() - floor.at >= POOL_FLOOR_MS) {
+        floor.pending = mongoPoolTotalsKobo(roundId)
+            .then(kobo => { floor.kobo = kobo; return kobo; }, () => floor.kobo)
+            .finally(() => { floor.at = Date.now(); floor.pending = null; });
+    }
+    // A round's first read waits for its first count; later reads use the last one.
+    return floor.kobo || floor.pending;
+}
+
+async function livePoolTotalsKobo(roundId) {
+    const floorRead = poolFloorKobo(roundId);
+    let hash = null;
+    if (pubClient.isReady) {
+        try { hash = await withTimeout(pubClient.hGetAll(`pools:${roundId}`), 1000, 'Redis HGETALL'); }
+        catch (e) { hash = null; }
+    }
+    if (!hash) return mongoPoolTotalsKobo(roundId);
+    const floor = (await floorRead) || {};
+    const kobo = {};
+    for (const c of ['green', 'purple', 'blue']) kobo[c] = Math.max(Number(hash[c]) || 0, floor[c] || 0);
+    return kobo;
+}
+
 async function getRedisPools(roundId) {
     const readStartTimestamp = Date.now();
     const cacheExpiresAt = readStartTimestamp + ROUND_CACHE_TTL;
@@ -1173,20 +1310,10 @@ async function getRedisPools(roundId) {
         }
     }
 
-    const agg = await Bet.aggregate([
-        { $match: { roundId } },
-        { $group: { _id: { $toLower: "$color" }, total: { $sum: "$amount" } } }
-    ]).read('primary');
+    const poolsKobo = await livePoolTotalsKobo(roundId);
 
     const queryCompletionTimestamp = Date.now();
     const genAfter = poolGenerations[roundId] || 0;
-
-    const poolsKobo = { green: 0, purple: 0, blue: 0 };
-    for (const item of agg) {
-        if (item._id && poolsKobo[item._id] !== undefined) {
-            poolsKobo[item._id] = item.total;
-        }
-    }
 
     const pools = {
         green: poolsKobo.green / 100,
@@ -1359,8 +1486,17 @@ async function finalizeRound(override = null) {
             // commits, so the client never sees WON/LOST before the database
             // has actually stored the result.
 
-            const bets = await Bet.find({ roundId }).session(session);
+            // The round's bets are settled in a handful of grouped writes, not several
+            // round trips per bet, so a round with thousands of bets still commits in a
+            // second or two, before its reveal. The outcome is exactly what settling the
+            // bets one at a time, in order, used to give.
+            const bets = await Bet.find({ roundId }).session(session).lean();
             bonusStakes.clear(); // reset on every attempt of the transaction
+            const betWrites = [];
+            const stakeRecordWrites = [];
+            const winsByUser = new Map();       // userId -> { payout, freeWinnings, wins }
+            const winningBets = [];             // { bet, payoutKobo, event }, in bet order
+            const cashStakesByUser = new Map(); // userId -> [kobo, ...], in bet order
             for (const bet of bets) {
                 const color = bet.color.toLowerCase();
                 if (colorStats[color]) {
@@ -1388,8 +1524,25 @@ async function finalizeRound(override = null) {
                 const grossKobo = isWinner ? bet.amount * multipliers[winner] : 0;
                 const payoutKobo = isWinner && bet.isFreeBet ? grossKobo - bet.amount : grossKobo;
                 totalPayoutKobo += payoutKobo;
+                const result = isWinner ? "WON" : "LOST";
 
-                await Bet.updateOne({ _id: bet._id }, { $set: { settled: true, result: isWinner ? "WON" : "LOST", payout: payoutKobo } }).session(session);
+                betWrites.push({ updateOne: { filter: { _id: bet._id }, update: { $set: { settled: true, result, payout: payoutKobo } } } });
+                if (bet.transactionId) {
+                    stakeRecordWrites.push({ updateOne: { filter: { _id: bet.transactionId }, update: { $set: { status: 'success', winningColor: winner, payout: payoutKobo } } } });
+                }
+
+                // Queue the authoritative result for emission after the transaction
+                // commits. The mapped amount/payout are in Naira. A winner's balance is
+                // filled in below, once the wins have been paid.
+                const event = {
+                    bet: mapBet({ ...bet, isFreeBet: bet.isFreeBet === true, settled: true, result, payout: payoutKobo }),
+                    userId: bet.userId,
+                    balance: null,
+                    payout: payoutKobo / 100,
+                    color: bet.color,
+                    result
+                };
+                settledEvents.push(event);
 
                 // Collect stakes; bonus progress is applied once per player per round after the loop.
                 // A free stake is not the player's money, so it counts toward neither bonus
@@ -1401,22 +1554,13 @@ async function finalizeRound(override = null) {
                 stakeInfo.colors.add(color);
 
                 if (isWinner) {
-                    const winInc = { balance: payoutKobo, "stats.totalWins": 1 };
-                    if (bet.isFreeBet) winInc.totalFreeBetWinnings = payoutKobo;
-                    const user = await User.findOneAndUpdate({ userId: bet.userId }, { $inc: winInc }, { session, new: true });
-                    await Transaction.create([{
-                        userId: bet.userId,
-                        username: bet.username || "User",
-                        type: 'win',
-                        amount: bet.amount,
-                        payout: payoutKobo,
-                        isFreeBet: bet.isFreeBet === true,
-                        status: 'success',
-                        roundId,
-                        winningColor: winner,
-                        userColor: bet.color,
-                        balanceAfter: user ? user.balance : 0
-                    }], { session });
+                    // Paid below, all of a player's wins this round in one write.
+                    const won = winsByUser.get(bet.userId) || { payout: 0, freeWinnings: 0, wins: 0 };
+                    won.payout += payoutKobo;
+                    won.wins += 1;
+                    if (bet.isFreeBet) won.freeWinnings += payoutKobo;
+                    winsByUser.set(bet.userId, won);
+                    winningBets.push({ bet, payoutKobo, event });
                     winningPlayers.push({ username: bet.username, userId: bet.userId, betAmount: bet.amount, winningAmount: payoutKobo });
 
                     // Notify WIN (queued; sent only after the database commit)
@@ -1452,46 +1596,86 @@ async function finalizeRound(override = null) {
                         idempotencyKey: `loss_${roundId}_${bet._id}`
                     });
                 }
-                if (bet.transactionId) {
-                    await Transaction.updateOne({ _id: bet.transactionId }, { $set: { status: 'success', winningColor: winner, payout: payoutKobo } }).session(session);
-                }
-
-                // Queue the authoritative result for emission after the
-                // transaction commits. The mapped amount/payout are in Naira.
-                const settledBet = {
-                    ...bet.toObject(),
-                    settled: true,
-                    result: isWinner ? "WON" : "LOST",
-                    payout: payoutKobo
-                };
-                settledEvents.push({
-                    bet: mapBet(settledBet),
-                    userId: bet.userId,
-                    balance: isWinner ? (await User.findOne({ userId: bet.userId }).session(session)).balance / 100 : null,
-                    payout: payoutKobo / 100,
-                    color: bet.color,
-                    result: isWinner ? "WON" : "LOST"
-                });
 
                 // Phase 2: Referral Gameplay Tracking. Only cash stakes count toward the
                 // gameplay requirement: a free stake is not the player's money, and
                 // counting it would let the free bet from one referral qualify the next.
-                const referral = bet.isFreeBet ? null : await ReferralHistory.findOne({ referredUserId: bet.userId, status: 'FIRST_DEPOSIT_COMPLETED' }).session(session);
-                if (referral) {
-                    referral.wagerVolume += bet.amount;
+                if (!bet.isFreeBet) {
+                    if (!cashStakesByUser.has(bet.userId)) cashStakesByUser.set(bet.userId, []);
+                    cashStakesByUser.get(bet.userId).push(bet.amount);
+                }
+            }
+
+            if (betWrites.length) await Bet.bulkWrite(betWrites, { session, ordered: true });
+            if (stakeRecordWrites.length) await Transaction.bulkWrite(stakeRecordWrites, { session, ordered: true });
+
+            if (winsByUser.size) {
+                const userWrites = [];
+                for (const [userId, won] of winsByUser) {
+                    const winInc = { balance: won.payout, "stats.totalWins": won.wins };
+                    if (won.freeWinnings > 0) winInc.totalFreeBetWinnings = won.freeWinnings;
+                    userWrites.push({ updateOne: { filter: { userId }, update: { $inc: winInc } } });
+                }
+                await User.bulkWrite(userWrites, { session, ordered: true });
+
+                // Each win record, and each winner's balance_update, carries the balance
+                // just after that win, as when wins were paid one at a time: the balance
+                // now, less the player's wins that come after it in this round.
+                const balanceNow = new Map();
+                const paid = await User.find({ userId: { $in: Array.from(winsByUser.keys()) } }).select('userId balance').session(session).lean();
+                for (const u of paid) balanceNow.set(u.userId, u.balance);
+                const stillToCome = new Map(Array.from(winsByUser, ([userId, won]) => [userId, won.payout]));
+                const winRecords = [];
+                for (const { bet, payoutKobo, event } of winningBets) {
+                    const later = stillToCome.get(bet.userId) - payoutKobo;
+                    stillToCome.set(bet.userId, later);
+                    let balanceAfter = 0;
+                    if (balanceNow.has(bet.userId)) {
+                        balanceAfter = balanceNow.get(bet.userId) - later;
+                        event.balance = balanceAfter / 100;
+                    }
+                    winRecords.push({
+                        userId: bet.userId,
+                        username: bet.username || "User",
+                        type: 'win',
+                        amount: bet.amount,
+                        payout: payoutKobo,
+                        isFreeBet: bet.isFreeBet === true,
+                        status: 'success',
+                        roundId,
+                        winningColor: winner,
+                        userColor: bet.color,
+                        balanceAfter
+                    });
+                }
+                await Transaction.insertMany(winRecords, { session, ordered: true });
+            }
+
+            // Phase 3: a player's cash stakes are added in bet order and stop counting
+            // at the one that meets the requirement, which qualifies the referral and
+            // grants both free bets in this same transaction (qualifyReferral). While
+            // the programme is switched off (referral_enabled), the progress still
+            // counts but nobody qualifies; the first cash bet after it is back on
+            // completes it.
+            if (cashStakesByUser.size) {
+                const referrals = await ReferralHistory.find({ referredUserId: { $in: Array.from(cashStakesByUser.keys()) }, status: 'FIRST_DEPOSIT_COMPLETED' }).session(session);
+                if (referrals.length) {
                     // Read by the same rule as deposit crediting and the referral
                     // screen, so a setting typed by hand is understood the same way
                     // in all three (utils/referralConfig.js).
                     const requiredGameplay = await gameplayRequirement(session);
-
-                    // Phase 3: qualify and grant both free bets in this same transaction
-                    // (qualifyReferral). While the programme is switched off
-                    // (referral_enabled), the progress above still counts but nobody
-                    // qualifies; the first cash bet after it is back on completes it.
-                    if (referral.wagerVolume >= requiredGameplay && await referralsEnabled(session)) {
-                        await qualifyReferral(referral, session, pendingNotifications);
-                    } else {
-                        await referral.save({ session });
+                    let enabled = null;
+                    for (const referral of referrals) {
+                        let qualifies = false;
+                        for (const kobo of cashStakesByUser.get(referral.referredUserId) || []) {
+                            referral.wagerVolume += kobo;
+                            if (referral.wagerVolume >= requiredGameplay) {
+                                if (enabled === null) enabled = await referralsEnabled(session);
+                                if (enabled) { qualifies = true; break; }
+                            }
+                        }
+                        if (qualifies) await qualifyReferral(referral, session, pendingNotifications);
+                        else await referral.save({ session });
                     }
                 }
             }
@@ -1555,7 +1739,10 @@ async function finalizeRound(override = null) {
         // clients see the result or receive authoritative wallet updates.
         if (!override) io.emit("round_result", { winner, roundId });
         for (const event of settledEvents) {
-            io.emit("bet_settled", event.bet);
+            // Each player hears about their own bets only. Everyone else's feed shows
+            // the result from round_result (apps from this release) or from the
+            // refresh that transaction_update starts (older installs).
+            io.to(event.userId).emit("bet_settled", event.bet);
 
             if (event.result === "WON" && event.balance != null) {
                 io.to(event.userId).emit("balance_update", {
@@ -1568,20 +1755,33 @@ async function finalizeRound(override = null) {
             }
         }
 
+        // Bonus wagering progress: best effort, counted once per player per round. Backing several
+        // colours in one round is hedging, so it does not count toward bonus requirements.
+        // Everyone's progress is saved together: player by player it took over a minute
+        // in a round of 2,000 players. It is saved before the round's notifications go
+        // out, so it never waits behind thousands of them for a database connection.
+        const roundStakes = new Map();
+        for (const [stakeUserId, info] of bonusStakes) {
+            if (info.total <= 0) continue; // free bets only: nothing of the player's own was staked
+            roundStakes.set(stakeUserId, { fullStake: info.total, bonusStake: info.colors.size > 1 ? 0 : info.total });
+        }
+        if (roundStakes.size) {
+            try {
+                await updateBonusProgressForRound(io, roundStakes);
+            } catch (bonusErr) { console.error('Bonus progress update failed for round', roundId, bonusErr.message); }
+        }
+
         // Win/loss notifications, and those for any referral free bets granted in this
         // round, go out only now that the payout is committed.
         for (const n of pendingNotifications) createNotification(io, n);
 
-        // Bonus wagering progress: best effort, counted once per player per round. Backing several
-        // colours in one round is hedging, so it does not count toward bonus requirements.
-        for (const [stakeUserId, info] of bonusStakes) {
-            if (info.total <= 0) continue; // free bets only: nothing of the player's own was staked
-            try {
-                await updateBonusProgress(io, stakeUserId, { fullStake: info.total, bonusStake: info.colors.size > 1 ? 0 : info.total });
-            } catch (bonusErr) { console.error('Bonus progress update failed for', stakeUserId, bonusErr.message); }
-        }
-
-        io.emit("transaction_update");
+        // The round's records are committed: its players re-read their bets and
+        // history. Installs from before this release also refresh their feed and top
+        // wins on this message, so they get it whether or not they bet. Sent to
+        // everyone, it had every phone download four lists at the same moment.
+        io.to(LEGACY_FEED_ROOM).emit("transaction_update");
+        const bettors = Array.from(bonusStakes.keys());
+        if (bettors.length) io.to(bettors).except(LEGACY_FEED_ROOM).emit("transaction_update");
         adminIo.emit("stats_update");
         adminIo.emit("transaction_update");
         adminIo.emit("round_history_update");
@@ -2177,25 +2377,24 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
         if (betObj) {
             if (betNotification) createNotification(io, betNotification);
             await broadcastInvalidation('pool', actualRoundId);
-            // Redis pool update executes ONLY after MongoDB transaction has committed successfully!
-            const redisStart = Date.now();
-            console.log(`[REDIS DIAGNOSTIC] Pre-hIncrBy check for round ${actualRoundId} | pubClient.isReady: ${pubClient.isReady} | pubClient.isOpen: ${pubClient.isOpen}`);
-            try {
-                await Promise.race([
-                    pubClient.hIncrBy(`pools:${actualRoundId}`, color, kobo),
-                    new Promise((_, reject) => setTimeout(() => reject(new Error("Redis HINCRBY timeout")), 4000))
-                ]);
-                const redisDuration = Date.now() - redisStart;
-                console.log(`✅ [REDIS DIAGNOSTIC] hIncrBy completed successfully in ${redisDuration}ms for round ${actualRoundId}`);
-            } catch (redisErr) {
-                const redisDuration = Date.now() - redisStart;
-                console.error(`⚠️ [REDIS DIAGNOSTIC] hIncrBy non-fatal warning after ${redisDuration}ms for round ${actualRoundId}:`, redisErr.message);
+            // Added to the live pool totals (getRedisPools) only now that the bet is
+            // committed. The key is kept for a day, long after its round. Before, one
+            // was left behind for good every round, and two log lines were written per bet.
+            if (pubClient.isReady) {
+                const poolKey = `pools:${actualRoundId}`;
+                const redisStart = Date.now();
+                try {
+                    await withTimeout(pubClient.multi().hIncrBy(poolKey, color, kobo).expire(poolKey, 86400).exec(), 4000, 'Redis HINCRBY');
+                } catch (redisErr) {
+                    // Not fatal: the MongoDB count behind the live totals includes this bet.
+                    console.error(`⚠️ [REDIS] Pool total not updated after ${Date.now() - redisStart}ms for round ${actualRoundId}:`, redisErr.message);
+                }
             }
 
             const mapped = mapBet(betObj);
-            io.emit("new_bet", mapped);
+            queueBetForFeed(mapped); // players see it within a second (flushBetFeed)
             adminIo.emit("new_bet", mapped);
-            adminIo.emit("stats_update");
+            adminStatsDue = true;    // sent with the next feed, at most once a second
         }
 
         const simulateTimeout = (process.env.NODE_ENV === 'test' && process.env.ALLOW_TEST_HOOKS === 'true' && mongoose.connection.name === 'colorpool_test' && ['127.0.0.1', 'localhost'].includes(mongoose.connection.host) && req.headers['x-test-simulate-timeout'] === 'true');
@@ -2508,13 +2707,19 @@ app.get('/my-bets', verifyToken, async (req, res) => {
 
 app.get('/all-bets', verifyToken, async (req, res) => {
     if (!game) return res.json({ success: true, data: [] });
-    const bets = await Bet.find({ roundId: game.roundId }).sort({ time: -1 }).limit(50);
-    res.json({ success: true, data: bets.map(mapBet) });
+    const roundId = game.roundId;
+    // The same list for every player: read at most once a second per instance.
+    const data = await cachedPublicRead('all-bets:' + roundId, 1000, async () =>
+        (await Bet.find({ roundId }).sort({ time: -1 }).limit(50)).map(mapBet));
+    res.json({ success: true, data });
 });
 
 app.get('/top-wins', verifyToken, async (req, res) => {
     try {
-        const wins = await Transaction.aggregate([
+        // The same list for every player, and the aggregation behind it reads every
+        // win ever recorded: one read per instance, kept until a round settles
+        // (broadcastInvalidation) or for 30 seconds at most.
+        const wins = await cachedPublicRead('top-wins', 30000, () => Transaction.aggregate([
             { $match: { type: 'win', status: 'success' } },
             { $addFields: { sortPayout: { $ifNull: ["$payout", "$amount"] } }},
             { $sort: { sortPayout: -1 } },
@@ -2552,7 +2757,7 @@ app.get('/top-wins', verifyToken, async (req, res) => {
                 }
             }},
             { $project: { betInfo: 0, userInfo: 0, sortPayout: 0 } }
-        ]);
+        ]));
         res.json({ success: true, data: wins.map(mapTx) });
     } catch (e) { res.status(500).json({ success: false }); }
 });

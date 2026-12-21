@@ -19,50 +19,112 @@ const updateBonusProgress = async (io, userId, stake, session = null) => {
     const fullStake = typeof stake === 'number' ? stake : (stake.fullStake || 0);
     const bonusStake = typeof stake === 'number' ? stake : (stake.bonusStake || 0);
 
-    // Lifetime wager volume always counts the full stake (used by the withdrawal turnover rule).
-    await User.findOneAndUpdate({ userId }, { $inc: { totalWagered: fullStake } }, { session });
+    await updateBonusProgressForRound(io, new Map([[userId, { fullStake, bonusStake }]]), session);
+};
 
-    if (bonusStake <= 0) return;
+// One round of progress on a bonus the player is clearing: the stake counts toward wagering,
+// the round counts once, and the bonus is ready when both requirements are met.
+const nextBonusProgress = (bonus, bonusStake) => {
+    const wageringAchieved = (bonus.wageringAchieved || 0) + bonusStake;
+    const roundsPlayed = (bonus.roundsPlayed || 0) + 1; // once per player per round
+    const ready = wageringAchieved >= (bonus.wageringRequired || 0)
+        && roundsPlayed >= (bonus.roundsRequired || 0);
+    return { ready, conversionStatus: ready ? 'READY_TO_CONVERT' : 'IN_PROGRESS' };
+};
 
-    const now = new Date();
-    const activeBonuses = await Bonus.find({
-        userId,
+const announceBonusReady = (io, userId, bonus) => {
+    createNotification(io, {
+        uid: userId,
+        title: 'Bonus Ready to Convert! 🎊',
+        body: `Requirements for ${bonus.title} are completed. You can now convert it to your Main Wallet.`,
+        type: 'bonus',
+        priority: 'high',
+        route: '/bonus_center',
+        category: 'promo',
+        icon: 'auto_fix_high',
+        idempotencyKey: `ready_conv_${bonus._id}`
+    });
+
+    io.to(userId).emit('bonus_ready_to_convert', { bonusId: bonus._id, title: bonus.title });
+};
+
+// A write that could not get a database connection in time was never sent, so it is
+// safe to try once more. Nothing else is retried: these writes add to totals, and a
+// write that failed any other way may already have been applied.
+const isNeverSent = e => !!e && (e.name === 'MongoWaitQueueTimeoutError'
+    || /checking out a connection/i.test(e.message || ''));
+const onceMoreIfNeverSent = async (work) => {
+    try {
+        return await work();
+    } catch (e) {
+        if (!isNeverSent(e)) throw e;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        return work();
+    }
+};
+
+/**
+ * Bonus progress for everyone who staked in one round, in at most three database trips
+ * (one write for everyone's turnover, one read and one write for the bonuses being cleared)
+ * instead of several trips per player.
+ *
+ * @param {Object} io - Socket.io instance
+ * @param {Map<string, {fullStake: number, bonusStake: number}>} stakes - per player, in Kobo
+ * @param {Object} [session] - Optional Mongoose session
+ */
+const updateBonusProgressForRound = async (io, stakes, session = null) => {
+    const options = session ? { ordered: false, session } : { ordered: false };
+    // Inside a transaction, a failure rolls the whole transaction back and it retries itself.
+    const send = session ? (work => work()) : onceMoreIfNeverSent;
+    const turnoverOps = [];
+    const bonusStakeByUser = new Map();
+
+    for (const [userId, stake] of stakes) {
+        const fullStake = Number(stake && stake.fullStake) || 0;
+        const bonusStake = Number(stake && stake.bonusStake) || 0;
+        // Lifetime wager volume always counts the full stake (used by the withdrawal turnover rule).
+        if (fullStake > 0) {
+            turnoverOps.push({ updateOne: { filter: { userId }, update: { $inc: { totalWagered: fullStake } } } });
+        }
+        if (bonusStake > 0) bonusStakeByUser.set(userId, bonusStake);
+    }
+
+    if (turnoverOps.length) await send(() => User.bulkWrite(turnoverOps, options));
+    if (bonusStakeByUser.size === 0) return { bonusesAdvanced: 0, bonusesReady: 0 };
+
+    const activeBonuses = await send(() => Bonus.find({
+        userId: { $in: Array.from(bonusStakeByUser.keys()) },
         status: 'CLAIMED',
         conversionStatus: { $in: ['LOCKED', 'IN_PROGRESS'] },
-        expiresAt: { $gt: now }
-    }).session(session);
+        expiresAt: { $gt: new Date() }
+    })
+        .select('userId title wageringAchieved wageringRequired roundsPlayed roundsRequired')
+        .session(session)
+        .lean());
 
+    const bonusOps = [];
+    const nowReady = [];
     for (const bonus of activeBonuses) {
-        bonus.wageringAchieved += bonusStake;
-        bonus.roundsPlayed += 1; // once per player per round
-
-        if (bonus.conversionStatus === 'LOCKED') {
-            bonus.conversionStatus = 'IN_PROGRESS';
-        }
-
-        const wageringMet = bonus.wageringAchieved >= bonus.wageringRequired;
-        const roundsMet = bonus.roundsPlayed >= bonus.roundsRequired;
-
-        if (wageringMet && roundsMet) {
-            bonus.conversionStatus = 'READY_TO_CONVERT';
-
-            createNotification(io, {
-                uid: userId,
-                title: 'Bonus Ready to Convert! 🎊',
-                body: `Requirements for ${bonus.title} are completed. You can now convert it to your Main Wallet.`,
-                type: 'bonus',
-                priority: 'high',
-                route: '/bonus_center',
-                category: 'promo',
-                icon: 'auto_fix_high',
-                idempotencyKey: `ready_conv_${bonus._id}`
-            });
-
-            io.to(userId).emit('bonus_ready_to_convert', { bonusId: bonus._id, title: bonus.title });
-        }
-
-        await bonus.save({ session });
+        const bonusStake = bonusStakeByUser.get(bonus.userId);
+        const next = nextBonusProgress(bonus, bonusStake);
+        bonusOps.push({
+            updateOne: {
+                // Never touch a bonus that was converted or expired in the meantime.
+                filter: { _id: bonus._id, conversionStatus: { $in: ['LOCKED', 'IN_PROGRESS'] } },
+                update: {
+                    $inc: { wageringAchieved: bonusStake, roundsPlayed: 1 },
+                    $set: { conversionStatus: next.conversionStatus }
+                }
+            }
+        });
+        if (next.ready) nowReady.push(bonus);
     }
+
+    if (bonusOps.length) await send(() => Bonus.bulkWrite(bonusOps, options));
+    // Announce only once the progress is saved.
+    for (const bonus of nowReady) announceBonusReady(io, bonus.userId, bonus);
+
+    return { bonusesAdvanced: bonusOps.length, bonusesReady: nowReady.length };
 };
 
 /**
@@ -219,4 +281,4 @@ const expireBonuses = async (userId) => {
     } catch (e) { console.error("Error expiring bonuses:", e); }
 };
 
-module.exports = { updateBonusProgress, checkWithdrawalEligibility, convertBonusToMain, expireBonuses };
+module.exports = { updateBonusProgress, updateBonusProgressForRound, checkWithdrawalEligibility, convertBonusToMain, expireBonuses };
