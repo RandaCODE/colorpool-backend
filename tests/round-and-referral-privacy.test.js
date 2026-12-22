@@ -12,6 +12,9 @@
  * Referral code check (POST /referral/validate): the inviter's name follows the
  * Live Bets rule, never more than two letters of an email address.
  *
+ * Invite list (GET /referral/history): a player who signs up with the code is
+ * listed for the inviter under the same rule.
+ *
  * The referral programme is switched on for the run if it was off, and put back
  * as it was. Notifications go to colorpool_test
  * (tests/notifications-stub.preload.cjs). Every document created for the test is
@@ -139,6 +142,16 @@ async function main() {
     check('no more of the inviter\'s email address in the reply', !v.text.toLowerCase().includes(inviter.local.toLowerCase()) && !v.text.includes('@'), v.text);
     const self = await call('POST', inviter.uid, '/referral/validate', { code: inviter.code });
     check('the inviter still cannot use their own code', self.status === 400, self.status);
+
+    console.log('\n  Invite list');
+    const joiner = tag + 'N';
+    const joined = await call('GET', joiner, '/game-state?ref=' + encodeURIComponent(inviter.code));
+    check('a new player signs up with the code', joined.status === 200 && joined.body.success === true, joined.status);
+    const list = (await call('GET', inviter.uid, '/referral/history')).body.data || [];
+    const shortName = joiner.toLowerCase().slice(0, 2) + '***';
+    check('the inviter\'s list shows the new player\'s email name cut to two letters (' + shortName + ')',
+        list.length === 1 && list[0].username === shortName, JSON.stringify(list.map(h => h.username)));
+    check('no more of the new player\'s email address in the list', !JSON.stringify(list).toLowerCase().includes(joiner.toLowerCase()), JSON.stringify(list));
 }
 
 async function stopServer() {

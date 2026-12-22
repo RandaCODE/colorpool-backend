@@ -2167,10 +2167,14 @@ app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
                         await ReferralHistory.create({
                             referrerId: referrer.userId,
                             referredUserId: userId,
-                            // The chosen username, not the email prefix: this is the
-                            // name the referrer sees in their invite list, and it is
-                            // a signed claim on the verified token, not request body.
-                            referredUsername: req.user.name || req.user.email?.split('@')[0] || 'User',
+                            // The name the referrer sees in their invite list, read off
+                            // the verified token, not the request body. Same rule as
+                            // Live Bets: a chosen username as it is, a name taken from
+                            // the email address cut to two letters ("tu***"). This is
+                            // the new player's very first call, which the app can make
+                            // before their username has reached the token, so many
+                            // rows get the shortened form.
+                            referredUsername: publicName(req.user.name || req.user.email?.split('@')[0], req.user.email),
                             status: 'REGISTERED'
                         });
                         attached = true;
