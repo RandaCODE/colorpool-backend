@@ -2009,6 +2009,34 @@ const mapTx = t => {
     };
 };
 
+// The name other players see. A name the player chose at sign-up is shown as it is.
+// Accounts made before sign-up asked for one carry the start of their email address
+// instead: that is cut to its first two letters, so no part of an address is published.
+const publicName = (name, email) => {
+    const n = typeof name === 'string' ? name.trim() : '';
+    if (!n || n === 'User' || n === 'Player') return 'Player';
+    const local = typeof email === 'string' ? email.split('@')[0].trim().toLowerCase() : '';
+    if (!n.includes('@') && n.toLowerCase() !== local) return n;
+    const bare = n.split('@')[0].trim();
+    return bare ? bare.slice(0, bare.length > 2 ? 2 : 1) + '***' : 'Player';
+};
+
+// What every player may see of someone else's win, and nothing more: no balance,
+// user id, reference or description. These are the fields the app's Top Wins card
+// reads, in this release and every earlier one.
+const mapPublicWin = o => {
+    const t = mapTx(o);
+    return {
+        username: publicName(o.username, o.ownerEmail),
+        color: t.color,
+        amount: t.amount,
+        payout: t.payout,
+        profit: t.profit,
+        isFreeBet: o.isFreeBet === true,
+        createdAt: o.createdAt
+    };
+};
+
 // =======================
 // ROUTES
 // =======================
@@ -2718,8 +2746,9 @@ app.get('/top-wins', verifyToken, async (req, res) => {
     try {
         // The same list for every player, and the aggregation behind it reads every
         // win ever recorded: one read per instance, kept until a round settles
-        // (broadcastInvalidation) or for 30 seconds at most.
-        const wins = await cachedPublicRead('top-wins', 30000, () => Transaction.aggregate([
+        // (broadcastInvalidation) or for 30 seconds at most. Everyone sees this list,
+        // so each win is cut down to mapPublicWin before it is kept.
+        const wins = await cachedPublicRead('top-wins', 30000, async () => (await Transaction.aggregate([
             { $match: { type: 'win', status: 'success' } },
             { $addFields: { sortPayout: { $ifNull: ["$payout", "$amount"] } }},
             { $sort: { sortPayout: -1 } },
@@ -2738,27 +2767,26 @@ app.get('/top-wins', verifyToken, async (req, res) => {
             },
             { $unwind: { path: "$betInfo", preserveNullAndEmptyArrays: true } },
             {
+                // The email only, and only to recognise a name that was taken from it.
+                // It never leaves the server.
                 $lookup: {
                     from: 'users',
-                    localField: 'userId',
-                    foreignField: 'userId',
-                    as: 'userInfo'
+                    let: { uId: "$userId" },
+                    pipeline: [
+                        { $match: { $expr: { $eq: ["$userId", "$$uId"] } } },
+                        { $project: { _id: 0, email: 1 } },
+                        { $limit: 1 }
+                    ],
+                    as: 'owner'
                 }
             },
-            { $unwind: { path: "$userInfo", preserveNullAndEmptyArrays: true } },
-            { $addFields: {
-                username: {
-                    $ifNull: [
-                        "$username",
-                        "$betInfo.username",
-                        { $arrayElemAt: [{ $split: ["$userInfo.email", "@"] }, 0] },
-                        "User"
-                    ]
-                }
-            }},
-            { $project: { betInfo: 0, userInfo: 0, sortPayout: 0 } }
-        ]));
-        res.json({ success: true, data: wins.map(mapTx) });
+            { $project: {
+                username: { $ifNull: ["$username", "$betInfo.username"] },
+                ownerEmail: { $arrayElemAt: ["$owner.email", 0] },
+                type: 1, amount: 1, payout: 1, userColor: 1, winningColor: 1, isFreeBet: 1, createdAt: 1
+            } }
+        ])).map(mapPublicWin));
+        res.json({ success: true, data: wins });
     } catch (e) { res.status(500).json({ success: false }); }
 });
 
