@@ -590,7 +590,7 @@ async function main() {
     console.log('\n  [7] Bonus history');
     const kHistory = (await call('GET', uidK, '/bonuses/history')).body.data || [];
     const kRow = kHistory.find(h => h.bonusType === 'REFERRAL_REWARD');
-    check('K\'s row: Welcome Free Bet', kRow && kRow.title === 'Welcome Free Bet' && kRow.description === 'Free bet for joining with a referral code' && kRow.amount === reward / 100,
+    check('K\'s row: Invite Free Bet', kRow && kRow.title === 'Invite Free Bet' && kRow.description === 'Free bet for joining with a referral code' && kRow.amount === reward / 100,
         JSON.stringify(kRow));
     const refKHistory = (await call('GET', uidRefK, '/bonuses/history')).body.data || [];
     const refKRow = refKHistory.find(h => h.bonusType === 'REFERRAL_REWARD');

@@ -333,7 +333,7 @@ async function main() {
         check('referrer counted as qualified', refUser.qualifiedReferrals === (s.refUser.qualifiedReferrals || 0) + 1 && refUser.pendingReferrals === (s.refUser.pendingReferrals || 0) - 1,
             refUser.qualifiedReferrals + ' / ' + refUser.pendingReferrals);
         const rows = await ReferralTransaction.find({ referredUserId: uidR }).lean();
-        check('a history row for each side', rows.length === 2 && rows.some(x => x.userId === uidRef && x.reason === 'Referral Free Bet') && rows.some(x => x.userId === uidR && x.reason === 'Welcome Free Bet'),
+        check('a history row for each side', rows.length === 2 && rows.some(x => x.userId === uidRef && x.reason === 'Referral Free Bet') && rows.some(x => x.userId === uidR && x.reason === 'Invite Free Bet'),
             JSON.stringify(rows.map(x => [x.userId, x.reason])));
 
         const received = await waitFor(() => note(uidRef, 'ref_pay_' + uidR));

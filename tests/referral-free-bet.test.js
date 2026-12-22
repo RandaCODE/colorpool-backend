@@ -93,7 +93,7 @@ async function main() {
     const hist = await ReferralHistory.findOne({ referredUserId: referredId }).lean();
     check('history marked REWARD_PAID', hist.status === 'REWARD_PAID' && hist.rewardPaid && !hist.rewardPending, hist.status);
     const reasons = (await ReferralTransaction.find({ referredUserId: referredId }).lean()).map(t => t.reason).sort();
-    check('history rows say free bet', JSON.stringify(reasons) === '["Referral Free Bet","Welcome Free Bet"]', JSON.stringify(reasons));
+    check('history rows say free bet', JSON.stringify(reasons) === '["Invite Free Bet","Referral Free Bet"]', JSON.stringify(reasons));
     check('two notifications queued', sent.length === 2, sent.length);
     check('notifications say the stake is not returned', sent.length === 2 && sent.every(n => n.body.includes('free stake is not returned')), sent.map(n => n.body).join(' || '));
     check('notifications state the expiry', sent.length === 2 && sent.every(n => n.body.includes(days + ' day')), '');

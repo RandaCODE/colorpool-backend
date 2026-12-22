@@ -139,7 +139,9 @@ const processReferralReward = async (io, referredUserId, providedSession = null,
                     referredUsername: referral.referredUsername,
                     amount: rewardAmount,
                     status: 'success',
-                    reason: 'Welcome Free Bet',
+                    // Not "Welcome": every new player already gets the Welcome
+                    // Bonus, and this one is for joining through an invite.
+                    reason: 'Invite Free Bet',
                     paidAt: new Date()
                 }
             // ordered: true is required. Mongoose 9 refuses to create several

@@ -205,10 +205,14 @@ router.get('/history', verifyToken, async (req, res) => {
             })),
             ...refRewards.map(r => {
                 // Referral rewards are free bets now (utils/referralProcessor.js),
-                // recorded as 'Referral Free Bet' for the inviter and 'Welcome Free
+                // recorded as 'Referral Free Bet' for the inviter and 'Invite Free
                 // Bet' for the player invited. Calling them "Referral Reward" read as
-                // cash in the balance. Older rows keep the old wording.
-                const reason = r.reason || '';
+                // cash in the balance. Older rows keep the old wording, except the
+                // invited player's: it was recorded as 'Welcome Free Bet', which read
+                // as the Welcome Bonus every new player gets, so it shows the new name.
+                const stored = r.reason || '';
+                const invited = stored === 'Invite Free Bet' || stored === 'Welcome Free Bet';
+                const reason = invited ? 'Invite Free Bet' : stored;
                 const freeBet = /free bet/i.test(reason);
                 return {
                     id: r._id,
@@ -218,7 +222,7 @@ router.get('/history', verifyToken, async (req, res) => {
                     status: 'CLAIMED',
                     claimedAt: r.paidAt || r.createdAt,
                     transactionReference: `REF-${r._id.toString().substr(-6).toUpperCase()}`,
-                    description: reason === 'Welcome Free Bet'
+                    description: invited
                         ? 'Free bet for joining with a referral code'
                         : freeBet
                             ? `Free bet for inviting ${r.referredUsername || 'a friend'}`
