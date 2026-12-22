@@ -32,6 +32,8 @@ const { awardBonus } = require("./utils/bonusProcessor");
 const { updateBonusProgressForRound, checkWithdrawalEligibility } = require("./utils/conversionProcessor");
 const { publicName } = require("./utils/publicName");
 const { appVersionPolicy } = require("./utils/appVersion");
+const { LAGOS_TZ, startOfLagosDay } = require("./utils/lagosTime");
+const kycStore = require("./utils/kycStore");
 
 // Force stable DNS for MongoDB Atlas
 dns.setServers(['8.8.8.8', '8.8.4.4']);
@@ -227,6 +229,12 @@ function cachedPublicRead(key, ttlMs, load) {
     }
     return pending;
 }
+
+// The admin dashboard figures are kept for a few seconds (see /admin/stats).
+// An admin action that changes them moves to a new cache key, so the admin sees
+// the result straight away; a read already under way finishes into the old key.
+let adminStatsEpoch = 0;
+function invalidateAdminStats() { adminStatsEpoch++; }
 
 // Rejects if the promise has not settled within ms, and leaves no timer behind.
 function withTimeout(promise, ms, label) {
@@ -602,13 +610,14 @@ const adminSupportIo = io.of("/admin/support");
 // Helper to emit support statistics
 async function emitSupportStats() {
     try {
-        const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
+        const startOfToday = startOfLagosDay();
         const openTickets = await SupportTicket.countDocuments({ status: 'Open' });
         const pendingTickets = await SupportTicket.countDocuments({ status: 'Pending' });
         const resolvedToday = await SupportTicket.countDocuments({ status: 'Resolved', resolvedAt: { $gte: startOfToday } });
         const closedToday = await SupportTicket.countDocuments({ status: 'Closed', closedAt: { $gte: startOfToday } });
 
         const stats = { open: openTickets, pending: pendingTickets, resolvedToday, closedToday };
+        invalidateAdminStats();
         // Support Stats Updates
         adminSupportIo.emit('support_stats_update', stats);
         adminSupportIo.emit('ticketStatsUpdated', stats); // User requested name
@@ -658,8 +667,10 @@ const schemas = {
     }),
     adjustBalance: Joi.object({
         userId: Joi.string().required(),
-        amount: Joi.number().required(),
-        reason: Joi.string().required().max(100)
+        // Naira; negative for a debit. A zero adjustment did nothing but leave an
+        // empty record and a "credited by ₦0" message, and nothing capped a typo.
+        amount: Joi.number().min(-1000000).max(1000000).invalid(0).required(),
+        reason: Joi.string().trim().required().max(100)
     })
 };
 
@@ -2774,31 +2785,62 @@ app.get('/round/:roundId', verifyToken, async (req, res) => {
     res.json({ success: true, data: r });
 });
 
+// The daily bonus: a ₦100 free bet once every 24 hours. Like the referral free
+// bet, a win pays the winnings and the free stake is not returned. It used to be
+// ₦100 of cash, which a player who never deposited could save up and withdraw.
+const DAILY_FREE_BET_KOBO = 10000;
+
 app.post('/claim-bonus', verifyToken, async (req, res) => {
     const session = await mongoose.startSession();
     try {
-        let bal = 0;
-        await session.withTransaction(async () => {
-            const u = await User.findOneAndUpdate({ userId: req.user.uid, $or: [{ lastBonusClaimTime: { $lt: new Date(Date.now() - 86400000) } }, { lastBonusClaimTime: null }] }, { $inc: { balance: 10000 }, $set: { lastBonusClaimTime: new Date() } }, { session, new: true });
-            if (!u) throw new Error("Already claimed");
-            bal = u.balance;
-            const tx = await Transaction.create([{ userId: req.user.uid, type: 'bonus', amount: 10000, balanceAfter: u.balance }], { session });
+        // Same validity as the referral free bet (utils/referralProcessor.js).
+        const expiryConfig = await Config.findOne({ key: 'free_bet_expiry_days' }).lean();
+        const configuredDays = expiryConfig ? Number(expiryConfig.value) : NaN;
+        const expiryDays = Number.isFinite(configuredDays) && configuredDays > 0 ? configuredDays : 7;
 
-            // Notify Bonus Claimed
-            createNotification(io, {
-                uid: req.user.uid,
-                title: 'Daily Bonus! 🌟',
-                body: '₦100 has been added to your wallet as a daily bonus.',
-                type: 'bonus',
-                priority: 'normal',
-                route: '/wallet',
-                category: 'promo',
-                icon: 'redeem',
-                idempotencyKey: `bonus_${req.user.uid}_${new Date().toISOString().split('T')[0]}`
-            });
+        let u = null;
+        await session.withTransaction(async () => {
+            const now = new Date();
+            const expiresAt = new Date(now.getTime() + expiryDays * 86400000);
+            // A free bet that has already expired is worth nothing (liveFreeBetKobo).
+            // It is cleared here rather than brought back to life by the new date;
+            // one still running keeps the later of its own date and the new one.
+            const live = { $and: [
+                { $gt: ['$freeBetBalance', 0] },
+                { $gt: [{ $ifNull: ['$freeBetExpiresAt', new Date(0)] }, now] }
+            ] };
+            u = await User.findOneAndUpdate(
+                { userId: req.user.uid, $or: [{ lastBonusClaimTime: { $lt: new Date(now.getTime() - 86400000) } }, { lastBonusClaimTime: null }] },
+                [{ $set: {
+                    freeBetBalance: { $add: [{ $cond: [live, '$freeBetBalance', 0] }, DAILY_FREE_BET_KOBO] },
+                    freeBetExpiresAt: { $cond: [live, { $max: ['$freeBetExpiresAt', expiresAt] }, expiresAt] },
+                    totalFreeBetGranted: { $add: [{ $ifNull: ['$totalFreeBetGranted', 0] }, DAILY_FREE_BET_KOBO] },
+                    lastBonusClaimTime: now
+                } }],
+                { session, new: true, updatePipeline: true }
+            );
+            if (!u) throw new Error("Already claimed");
+            // Its own type, so it is not listed with the money in the player's
+            // wallet history (which showed "bonus" rows as deposits) and never
+            // counts as cash in the admin figures.
+            await Transaction.create([{ userId: req.user.uid, type: 'free_bet', amount: DAILY_FREE_BET_KOBO, isFreeBet: true, balanceAfter: u.balance, description: 'Daily free bet' }], { session });
         });
-        adminIo.emit("stats_update");
-        res.json({ success: true, data: { balance: bal / 100 } });
+
+        // Sent only now that the free bet is committed.
+        const validFor = `${expiryDays} day${expiryDays === 1 ? '' : 's'}`;
+        createNotification(io, {
+            uid: req.user.uid,
+            title: 'Daily Free Bet 🎁',
+            body: `You have a ₦100 free bet to use on any colour within ${validFor}. If it wins, you keep the winnings; the free stake is not returned.`,
+            type: 'bonus',
+            priority: 'normal',
+            route: '/wallet',
+            category: 'promo',
+            icon: 'redeem',
+            idempotencyKey: `bonus_${req.user.uid}_${new Date().toISOString().split('T')[0]}`
+        });
+        // balance is still sent, unchanged, for apps from before this release.
+        res.json({ success: true, data: { balance: u.balance / 100, freeBetBalance: liveFreeBetKobo(u) / 100, freeBetExpiresAt: u.freeBetExpiresAt } });
     } catch (e) { res.status(400).json({ success: false, error: e.message }); } finally { session.endSession(); }
 });
 
@@ -2858,92 +2900,122 @@ app.post('/withdraw', checkFinancialReadiness, strictLimiter, verifyToken, valid
 
 app.get('/admin/verify', verifyAdmin, (req, res) => res.json({ success: true }));
 
-app.get('/admin/stats', verifyAdmin, async (req, res) => {
-    try {
-        const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
-        const totalUsers = await User.countDocuments();
-        const newUsersToday = await User.countDocuments({ createdAt: { $gte: startOfToday } });
-        const onlineUsers = io.sockets.sockets.size;
+// Transaction types that move cash in or out of a wallet outside the game:
+// - deposit, withdrawal
+// - bonus: the daily bonus while it was cash, and admin credits ("Admin
+//   Adjustment: ..."); adjustment: admin debits
+// - bonus_conversion: a welcome or campaign bonus moved from the bonus wallet
+//   into cash. The bonus wallet itself is not cash, so the grant is not counted.
+// - referral_reward: the referral reward while it was paid as cash
+// Bets and wins are left out: the round totals already hold them, and matching
+// on these types keeps the read on the {status, type} index instead of
+// scanning every bet a player ever placed.
+const ADMIN_CASH_TX_TYPES = ['deposit', 'withdrawal', 'bonus', 'adjustment', 'bonus_conversion', 'referral_reward'];
 
-        const userStats = await User.aggregate([{ $group: { _id: null, totalLiability: { $sum: "$balance" } } }]);
-        const currentWalletLiability = (userStats[0]?.totalLiability || 0) / 100;
+async function loadAdminStats() {
+    const startOfToday = startOfLagosDay();
+    const isType = t => ({ $eq: ['$type', t] });
+    const today = { $gte: ['$createdAt', startOfToday] };
+    const isAdminCredit = { $and: [isType('bonus'), { $regexMatch: { input: { $ifNull: ['$description', ''] }, regex: '^Admin Adjustment' } }] };
+    const sumIf = (cond, value = '$amount') => ({ $sum: { $cond: [cond, value, 0] } });
 
-        const financialStats = await Transaction.aggregate([
-            { $match: { status: 'success' } },
+    const [
+        totalUsers, newUsersToday, userStats, financialStats, pendingWithdrawalAgg, gameStats,
+        openTickets, pendingTickets, resolvedToday, closedToday
+    ] = await Promise.all([
+        User.estimatedDocumentCount(),
+        User.countDocuments({ createdAt: { $gte: startOfToday } }),
+        User.aggregate([{ $group: { _id: null, totalLiability: { $sum: '$balance' } } }]),
+        Transaction.aggregate([
+            { $match: { status: 'success', type: { $in: ADMIN_CASH_TX_TYPES } } },
             { $group: {
                 _id: null,
-                totalDeposits: { $sum: { $cond: [{ $eq: ["$type", "deposit"] }, "$amount", 0] } },
-                totalWithdrawals: { $sum: { $cond: [{ $eq: ["$type", "withdrawal"] }, { $abs: "$amount" }, 0] } },
-                todayDeposits: { $sum: { $cond: [{ $and: [{ $eq: ["$type", "deposit"] }, { $gte: ["$createdAt", startOfToday] }] }, "$amount", 0] } },
-                todayWithdrawals: { $sum: { $cond: [{ $and: [{ $eq: ["$type", "withdrawal"] }, { $gte: ["$createdAt", startOfToday] }] }, { $abs: "$amount" }, 0] } }
+                totalDeposits: sumIf(isType('deposit')),
+                totalWithdrawals: sumIf(isType('withdrawal'), { $abs: '$amount' }),
+                todayDeposits: sumIf({ $and: [isType('deposit'), today] }),
+                todayWithdrawals: sumIf({ $and: [isType('withdrawal'), today] }, { $abs: '$amount' }),
+                bonusConversions: sumIf(isType('bonus_conversion')),
+                cashBonuses: sumIf({ $and: [{ $in: ['$type', ['bonus', 'referral_reward']] }, { $not: [isAdminCredit] }] }),
+                adminCredits: sumIf(isAdminCredit),
+                adminDebits: sumIf(isType('adjustment'), { $abs: '$amount' })
             } }
-        ]);
-
-        const pendingWithdrawalLiabilityAgg = await Transaction.aggregate([
+        ]),
+        Transaction.aggregate([
             { $match: { type: 'withdrawal', status: 'pending' } },
-            { $group: { _id: null, total: { $sum: { $abs: "$amount" } } } }
-        ]);
-        const pendingWithdrawalLiability = (pendingWithdrawalLiabilityAgg[0]?.total || 0) / 100;
-
-        const gameStats = await Round.aggregate([
+            { $group: { _id: null, total: { $sum: { $abs: '$amount' } } } }
+        ]),
+        Round.aggregate([
             { $group: {
                 _id: null,
-                totalBets: { $sum: "$totalPool" },
-                totalPayout: { $sum: "$totalPayout" },
-                totalProfit: { $sum: "$houseProfit" },
-                totalFreeBetStakes: { $sum: "$freeBetStake" },
+                totalBets: { $sum: '$totalPool' },
+                totalPayout: { $sum: '$totalPayout' },
+                totalProfit: { $sum: '$houseProfit' },
+                totalFreeBetStakes: { $sum: '$freeBetStake' },
                 count: { $sum: 1 }
             } }
-        ]);
+        ]),
+        SupportTicket.countDocuments({ status: 'Open' }),
+        SupportTicket.countDocuments({ status: 'Pending' }),
+        SupportTicket.countDocuments({ status: 'Resolved', resolvedAt: { $gte: startOfToday } }),
+        SupportTicket.countDocuments({ status: 'Closed', closedAt: { $gte: startOfToday } })
+    ]);
 
-        // Support Statistics - Updated to use status-specific timestamps
-        const openTickets = await SupportTicket.countDocuments({ status: 'Open' });
-        const pendingTickets = await SupportTicket.countDocuments({ status: 'Pending' });
-        const resolvedToday = await SupportTicket.countDocuments({ status: 'Resolved', resolvedAt: { $gte: startOfToday } });
-        const closedToday = await SupportTicket.countDocuments({ status: 'Closed', closedAt: { $gte: startOfToday } });
+    const fin = financialStats[0] || {};
+    const gme = gameStats[0] || {};
+    const naira = kobo => (kobo || 0) / 100;
+    const houseProfit = naira(gme.totalProfit);
+    const bonusCashPaid = naira((fin.bonusConversions || 0) + (fin.cashBonuses || 0));
 
-        const fin = financialStats[0] || { totalDeposits: 0, totalWithdrawals: 0, todayDeposits: 0, todayWithdrawals: 0 };
-        const gme = gameStats[0] || { totalBets: 0, totalPayout: 0, totalProfit: 0, count: 0 };
+    return {
+        totalUsers, newUsersToday,
+        totalDeposits: naira(fin.totalDeposits),
+        totalWithdrawals: naira(fin.totalWithdrawals),
+        todayDeposits: naira(fin.todayDeposits),
+        todayWithdrawals: naira(fin.todayWithdrawals),
+        todayNetCashFlow: naira(fin.todayDeposits) - naira(fin.todayWithdrawals),
+        currentWalletLiability: naira(userStats[0]?.totalLiability),
+        pendingWithdrawalLiability: naira(pendingWithdrawalAgg[0]?.total),
+        totalBets: naira(gme.totalBets),
+        totalPayout: naira(gme.totalPayout),
+        // Stakes lost by players minus winnings paid, from the rounds. Free-bet
+        // winnings are in the payouts; free-bet stakes are not cash, so they are
+        // never counted as house income.
+        houseProfit,
+        // Stakes paid from free bets: included in totalBets, never in
+        // houseProfit, which is why totalBets - totalPayout can exceed it.
+        totalFreeBetStakes: naira(gme.totalFreeBetStakes),
+        // Cash bonuses put into players' wallets, which the rounds do not see:
+        // bonus-wallet conversions, and the daily and referral bonuses from when
+        // they were paid as cash.
+        bonusCashPaid,
+        netProfit: houseProfit - bonusCashPaid,
+        // Admin balance adjustments, shown apart: a credit may be a correction
+        // (a deposit that was not recorded) rather than a cost.
+        adminCredits: naira(fin.adminCredits),
+        adminDebits: naira(fin.adminDebits),
+        totalRounds: gme.count || 0,
+        openTickets, pendingTickets, resolvedToday, closedToday
+    };
+}
 
-        const todayDeposits = fin.todayDeposits / 100;
-        const todayWithdrawals = fin.todayWithdrawals / 100;
-        const todayNetCashFlow = todayDeposits - todayWithdrawals;
-
-        res.json({
-            success: true,
-            data: {
-                totalUsers, newUsersToday, onlineUsers,
-                totalDeposits: fin.totalDeposits / 100,
-                totalWithdrawals: fin.totalWithdrawals / 100,
-                todayDeposits,
-                todayWithdrawals,
-                todayNetCashFlow,
-                currentWalletLiability,
-                pendingWithdrawalLiability,
-                totalBets: gme.totalBets / 100,
-                totalPayout: gme.totalPayout / 100,
-                houseProfit: gme.totalProfit / 100,
-                // Stakes paid from referral free bets: included in totalBets, never in
-                // houseProfit, which is why totalBets - totalPayout can exceed it.
-                totalFreeBetStakes: (gme.totalFreeBetStakes || 0) / 100,
-                totalRounds: gme.count,
-                // Support counts
-                openTickets,
-                pendingTickets,
-                resolvedToday,
-                closedToday
-            }
-        });
-    } catch (e) { res.status(500).json({ success: false }); }
+app.get('/admin/stats', verifyAdmin, async (req, res) => {
+    try {
+        // The dashboard asks again whenever a bet, round or withdrawal changes
+        // the figures, which can be every second; one copy a few seconds old
+        // serves them all instead of a full read for each.
+        const data = await cachedPublicRead('admin-stats:' + adminStatsEpoch, 5000, loadAdminStats);
+        res.json({ success: true, data: { ...data, onlineUsers: io.sockets.sockets.size } });
+    } catch (e) { console.error('[admin/stats]', e.message); res.status(500).json({ success: false, error: 'Could not load the figures. Please try again.' }); }
 });
 
 app.get('/admin/analytics', verifyAdmin, async (req, res) => {
     try {
-        const sevenDaysAgo = new Date(); sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+        // Today and the six days before it, each a whole day in Lagos time.
+        const sevenDaysAgo = new Date(startOfLagosDay().getTime() - 6 * 86400000);
         const profitTrends = await Round.aggregate([
             { $match: { createdAt: { $gte: sevenDaysAgo } } },
             { $group: {
-                _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+                _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: LAGOS_TZ } },
                 profit: { $sum: "$houseProfit" },
                 volume: { $sum: "$totalPool" }
             } },
@@ -2953,7 +3025,7 @@ app.get('/admin/analytics', verifyAdmin, async (req, res) => {
         const financeTrends = await Transaction.aggregate([
             { $match: { status: 'success', createdAt: { $gte: sevenDaysAgo }, type: { $in: ['deposit', 'withdrawal'] } } },
             { $group: {
-                _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+                _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: LAGOS_TZ } },
                 deposits: { $sum: { $cond: [{ $eq: ["$type", "deposit"] }, "$amount", 0] } },
                 withdrawals: { $sum: { $cond: [{ $eq: ["$type", "withdrawal"] }, { $abs: "$amount" }, 0] } }
             } },
@@ -3009,9 +3081,16 @@ app.get('/admin/withdrawals', verifyAdmin, async (req, res) => {
 
 app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction), async (req, res) => {
     const { transactionId, action, notes } = req.body;
+    if (!mongoose.isValidObjectId(transactionId)) return res.status(400).json({ success: false, error: "Invalid transaction" });
     const session = await mongoose.startSession();
+    // Sent once the change is committed. It used to go out from inside the
+    // transaction, so a reject that failed to save still told the player their
+    // money had been returned.
+    let notification = null;
+    let refunded = null;
     try {
         await session.withTransaction(async () => {
+            notification = null; refunded = null; // a retried transaction starts again
             const tx = await Transaction.findById(transactionId).session(session);
             if (!tx || tx.type !== 'withdrawal' || tx.status !== 'pending') throw new Error("Invalid transaction");
 
@@ -3019,8 +3098,7 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
                 tx.status = 'success';
                 await User.findOneAndUpdate({ userId: tx.userId }, { $inc: { totalWithdrawn: Math.abs(tx.amount) } }, { session });
 
-                // Notify Withdrawal Approved
-                createNotification(io, {
+                notification = {
                     uid: tx.userId,
                     title: 'Withdrawal Approved ✅',
                     body: `Your withdrawal for ₦${(Math.abs(tx.amount) / 100).toLocaleString()} has been approved.`,
@@ -3030,14 +3108,14 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
                     category: 'finance',
                     icon: 'check_circle',
                     idempotencyKey: `with_appr_${tx._id}`
-                });
+                };
             } else {
                 tx.status = 'rejected';
                 const u = await User.findOneAndUpdate({ userId: tx.userId }, { $inc: { balance: Math.abs(tx.amount) } }, { session, new: true });
+                if (!u) throw new Error("Player not found");
                 await Transaction.create([{ userId: tx.userId, type: 'refund', amount: Math.abs(tx.amount), balanceAfter: u.balance, status: 'success', description: `Refund: Rejected withdrawal` }], { session });
 
-                // Notify Withdrawal Rejected
-                createNotification(io, {
+                notification = {
                     uid: tx.userId,
                     title: 'Withdrawal Rejected ❌',
                     body: `Your withdrawal request was rejected. The funds have been returned to your wallet. Reason: ${notes || 'Not specified'}`,
@@ -3047,12 +3125,18 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
                     category: 'finance',
                     icon: 'cancel',
                     idempotencyKey: `with_rej_${tx._id}`
-                });
+                };
+                refunded = { userId: tx.userId, balance: u.balance };
             }
             tx.adminNotes = notes;
             tx.processedBy = req.user.uid;
+            tx.processedAt = new Date();
             await tx.save({ session });
         });
+        if (notification) createNotification(io, notification);
+        // The refunded money shows in the player's wallet without a reload.
+        if (refunded) io.to(refunded.userId).emit("balance_update", { balance: refunded.balance / 100 });
+        invalidateAdminStats();
         adminIo.emit("stats_update");
         res.json({ success: true });
     } catch (e) { res.status(400).json({ success: false, error: e.message }); } finally { session.endSession(); }
@@ -3060,15 +3144,22 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
 
 app.get('/admin/users', verifyAdmin, async (req, res) => {
     try {
-        const { search, page = 1, limit = 50 } = req.query;
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
         let query = {};
+        const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
         if (search) {
-            query = { $or: [ { userId: { $regex: search, $options: 'i' } }, { email: { $regex: search, $options: 'i' } } ] };
+            // Matched as plain text: a search such as "a+b" or "(" used to be
+            // read as a pattern, and failed or matched the wrong players.
+            const text = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+            query = { $or: [ { userId: text }, { email: text } ] };
         }
-        const users = await User.find(query).sort({ lastLogin: -1 }).limit(limit * 1).skip((page - 1) * limit);
+        // Newest players first. lastLogin is only ever set when a player is
+        // created, so it gave the same order with a misleading name.
+        const users = await User.find(query).sort({ createdAt: -1, _id: -1 }).limit(limit).skip((page - 1) * limit);
         const count = await User.countDocuments(query);
         res.json({ success: true, data: { users, totalPages: Math.ceil(count / limit), currentPage: page, totalUsers: count } });
-    } catch (e) { res.status(500).json({ success: false }); }
+    } catch (e) { console.error('[admin/users]', e.message); res.status(500).json({ success: false, error: 'Could not load the players. Please try again.' }); }
 });
 
 app.get('/admin/user/:userId', verifyAdmin, async (req, res) => {
@@ -3083,6 +3174,7 @@ app.get('/admin/user/:userId', verifyAdmin, async (req, res) => {
 
 app.post('/admin/user/toggle-flag', verifyAdmin, async (req, res) => {
     try {
+        if (typeof req.body.userId !== 'string' || !req.body.userId) return res.status(400).json({ success: false, error: 'userId is required' });
         const user = await User.findOne({ userId: req.body.userId });
         if (!user) return res.status(404).json({ success: false });
         user.isFlagged = !user.isFlagged;
@@ -3107,11 +3199,92 @@ app.post('/admin/user/toggle-flag', verifyAdmin, async (req, res) => {
     } catch (e) { res.status(500).json({ success: false }); }
 });
 
+// Identity checks (KYC). The submissions are in Firestore (utils/kycStore.js);
+// a review also sets kycStatus on the player's record here, which is what the
+// withdrawal check reads.
+const KYC_UID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+app.get('/admin/kyc', verifyAdmin, async (req, res) => {
+    const status = typeof req.query.status === 'string' ? req.query.status : 'pending';
+    if (!kycStore.KYC_STATUSES.includes(status)) return res.status(400).json({ success: false, error: 'status must be pending, verified or rejected' });
+    try {
+        res.json({ success: true, data: await kycStore.listKyc(status) });
+    } catch (e) {
+        console.error('[admin/kyc]', e.message);
+        res.status(502).json({ success: false, error: 'Could not load the KYC submissions. Please try again.' });
+    }
+});
+
+async function reviewKyc(req, res, status) {
+    const uid = req.params.uid;
+    if (!KYC_UID_RE.test(uid)) return res.status(400).json({ success: false, error: 'Invalid player id' });
+    let rejectionReason = null;
+    if (status === 'rejected') {
+        rejectionReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+        if (!rejectionReason) return res.status(400).json({ success: false, error: 'A reason is required' });
+        if (rejectionReason.length > 300) return res.status(400).json({ success: false, error: 'Keep the reason to 300 characters' });
+    }
+    try {
+        const record = await kycStore.getKyc(uid);
+        if (!record || !record.kyc.status) return res.status(404).json({ success: false, error: 'This player has not submitted KYC' });
+        const user = await User.findOne({ userId: uid }).select('kycStatus').lean();
+        if (!user) return res.status(404).json({ success: false, error: 'This player has no account on the game server yet' });
+        const previous = user.kycStatus || 'none';
+
+        // The game record first: it is the one money depends on. If the
+        // Firestore record then cannot be changed, it is put back, so the two
+        // never disagree and the admin can simply try again.
+        await User.updateOne({ userId: uid }, { $set: { kycStatus: status } });
+        try {
+            await kycStore.writeKycReview(uid, { status, reviewedBy: req.user.uid, rejectionReason });
+        } catch (e) {
+            await User.updateOne({ userId: uid, kycStatus: status }, { $set: { kycStatus: previous } })
+                .catch(err => console.error('[admin/kyc] could not put back kycStatus for a player:', err.message));
+            console.error('[admin/kyc] Firestore review write failed:', e.message);
+            return res.status(502).json({ success: false, error: "Could not update the player's KYC record, so nothing was changed. Please try again." });
+        }
+
+        createNotification(io, status === 'verified' ? {
+            uid,
+            title: 'Identity Verified ✅',
+            body: 'Your identity check was approved.',
+            type: 'kyc',
+            priority: 'high',
+            route: '/kyc',
+            category: 'security',
+            icon: 'verified_user',
+            idempotencyKey: `kyc_verified_${uid}_${Date.now()}`
+        } : {
+            uid,
+            title: 'Identity Check Unsuccessful',
+            body: `We could not verify your identity. Reason: ${rejectionReason}. Please check your details and submit again.`,
+            type: 'kyc',
+            priority: 'high',
+            route: '/kyc',
+            category: 'security',
+            icon: 'error_outline',
+            idempotencyKey: `kyc_rejected_${uid}_${Date.now()}`
+        });
+        res.json({ success: true, data: { uid, kycStatus: status } });
+    } catch (e) {
+        console.error('[admin/kyc review]', e.message);
+        res.status(500).json({ success: false, error: 'Something went wrong. Please try again.' });
+    }
+}
+
+app.post('/admin/kyc/:uid/approve', verifyAdmin, (req, res) => reviewKyc(req, res, 'verified'));
+app.post('/admin/kyc/:uid/reject', verifyAdmin, (req, res) => reviewKyc(req, res, 'rejected'));
+
 app.post('/admin/user/adjust-balance', verifyAdmin, validate(schemas.adjustBalance), async (req, res) => {
-    const kobo = Math.floor(req.body.amount * 100);
+    // Rounded, not floored: Math.floor(-10.5 * 100) is right, but a credit typed
+    // as 0.29 is 28.999... kobo in floating point and lost a kobo.
+    const kobo = Math.round(req.body.amount * 100);
+    if (kobo === 0) return res.status(400).json({ success: false, error: "Enter an amount of at least ₦0.01" });
     const session = await mongoose.startSession();
+    let done = null; // { balance, txId }, sent to the player once committed
     try {
         await session.withTransaction(async () => {
+            done = null;
             const targetUser = await User.findOne({ userId: req.body.userId }).session(session);
             if (!targetUser) {
                 throw new Error("User not found");
@@ -3132,22 +3305,27 @@ app.post('/admin/user/adjust-balance', verifyAdmin, validate(schemas.adjustBalan
                 throw new Error("Insufficient funds for debit adjustment");
             }
 
-            const tx = await Transaction.create([{ userId: req.body.userId, type: kobo > 0 ? 'bonus' : 'adjustment', amount: kobo, balanceAfter: user.balance, description: `Admin Adjustment: ${req.body.reason}`, processedBy: req.user.uid }], { session });
-            io.to(req.body.userId).emit("balance_update", { balance: user.balance / 100 });
-
-            // Notify Wallet Adjusted
-            createNotification(io, {
-                uid: req.body.userId,
-                title: kobo > 0 ? 'Wallet Credited 💸' : 'Wallet Debited 📉',
-                body: `Your wallet has been ${kobo > 0 ? 'credited' : 'debited'} by ₦${(Math.abs(kobo) / 100).toLocaleString()}. Reason: ${req.body.reason}`,
-                type: 'wallet',
-                priority: 'high',
-                route: '/transaction_history',
-                category: 'finance',
-                icon: kobo > 0 ? 'account_balance_wallet' : 'remove_circle',
-                idempotencyKey: `adj_${tx[0]._id}`
-            });
+            // The "Admin Adjustment:" description is how the dashboard tells an
+            // admin credit from a bonus (loadAdminStats); keep it.
+            const tx = await Transaction.create([{ userId: req.body.userId, type: kobo > 0 ? 'bonus' : 'adjustment', amount: kobo, balanceAfter: user.balance, description: `Admin Adjustment: ${req.body.reason}`, processedBy: req.user.uid, processedAt: new Date() }], { session });
+            done = { balance: user.balance, txId: tx[0]._id };
         });
+
+        // Only once committed: a failed adjustment used to tell the player it
+        // had been made.
+        io.to(req.body.userId).emit("balance_update", { balance: done.balance / 100 });
+        createNotification(io, {
+            uid: req.body.userId,
+            title: kobo > 0 ? 'Wallet Credited 💸' : 'Wallet Debited 📉',
+            body: `Your wallet has been ${kobo > 0 ? 'credited' : 'debited'} by ₦${(Math.abs(kobo) / 100).toLocaleString()}. Reason: ${req.body.reason}`,
+            type: 'wallet',
+            priority: 'high',
+            route: '/transaction_history',
+            category: 'finance',
+            icon: kobo > 0 ? 'account_balance_wallet' : 'remove_circle',
+            idempotencyKey: `adj_${done.txId}`
+        });
+        invalidateAdminStats();
         adminIo.emit("stats_update");
         res.json({ success: true });
     } catch (e) { res.status(400).json({ success: false, error: e.message }); } finally { session.endSession(); }
@@ -3155,13 +3333,15 @@ app.post('/admin/user/adjust-balance', verifyAdmin, validate(schemas.adjustBalan
 
 app.get('/admin/transactions', verifyAdmin, async (req, res) => {
     try {
-        const { type, status, userId, page = 1, limit = 50 } = req.query;
+        const { type, status, userId } = req.query;
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
         let query = {};
         if (type) query.type = type;
         if (status) query.status = status;
         if (userId) query.userId = userId;
 
-        const transactions = await Transaction.find(query).sort({ createdAt: -1 }).limit(limit * 1).skip((page - 1) * limit);
+        const transactions = await Transaction.find(query).sort({ createdAt: -1 }).limit(limit).skip((page - 1) * limit);
         res.json({ success: true, data: transactions.map(mapTx) });
     } catch (e) { res.status(500).json({ success: false }); }
 });

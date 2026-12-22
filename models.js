@@ -207,7 +207,15 @@ const transactionSchema = new mongoose.Schema({
   isFreeBet: { type: Boolean, default: false },
   balanceAfter: { type: Number },
   description: { type: String },
-  status: { type: String, enum: ['pending', 'success', 'failed'], default: 'success' },
+  // 'rejected': a withdrawal an admin turned down (its money is refunded in a
+  // separate 'refund' row). Without it in this list the reject could not be saved.
+  status: { type: String, enum: ['pending', 'success', 'failed', 'rejected'], default: 'success' },
+  // Set by the admin routes: who approved or rejected a withdrawal, or made a
+  // balance adjustment, when, and the note they gave. Without these fields
+  // Mongoose dropped the values silently.
+  adminNotes: { type: String },
+  processedBy: { type: String },
+  processedAt: { type: Date },
   reference: { type: String, unique: true, sparse: true }, // For Paystack
   bankDetails: {
     accountNumber: String,

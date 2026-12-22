@@ -3,6 +3,7 @@ const router = express.Router();
 const { SupportTicket, TicketMessage, AdminNote, User } = require('../models');
 const admin = require('firebase-admin');
 const { createNotification } = require('../utils/notificationHelper');
+const { startOfLagosDay } = require('../utils/lagosTime');
 
 // Middleware to verify Firebase token for Users
 async function verifyUser(req, res, next) {
@@ -197,7 +198,7 @@ router.post('/ticket/:ticketId/reply', verifyUser, async (req, res) => {
 
 router.get('/admin/stats', verifyAdmin, async (req, res) => {
     try {
-        const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
+        const startOfToday = startOfLagosDay();
         const open = await SupportTicket.countDocuments({ status: 'Open' });
         const pending = await SupportTicket.countDocuments({ status: 'Pending' });
         const resolvedToday = await SupportTicket.countDocuments({ status: 'Resolved', resolvedAt: { $gte: startOfToday } });
