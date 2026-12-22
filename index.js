@@ -31,6 +31,7 @@ const { liveFreeBetKobo } = require("./utils/freeBet");
 const { awardBonus } = require("./utils/bonusProcessor");
 const { updateBonusProgressForRound, checkWithdrawalEligibility } = require("./utils/conversionProcessor");
 const { publicName } = require("./utils/publicName");
+const { appVersionPolicy } = require("./utils/appVersion");
 
 // Force stable DNS for MongoDB Atlas
 dns.setServers(['8.8.8.8', '8.8.4.4']);
@@ -2102,6 +2103,24 @@ app.get('/ready', (req, res) => {
     });
 });
 
+// Which app builds may still play (utils/appVersion.js). The app asks when it
+// starts and when it comes back to the screen; an install older than
+// min_app_build shows an "Update required" screen instead of the game. Public,
+// because the check runs before sign-in, and it says nothing about anyone. Read
+// through a one-minute cache, so a change reaches phones within a minute.
+app.get('/app-version', async (req, res) => {
+    try {
+        const data = await cachedPublicRead('app-version', 60000, async () => {
+            const rows = await Config.find({ key: { $in: ['min_app_build', 'app_update_url'] } }).select('key value').lean();
+            const setting = key => (rows.find(r => r.key === key) || {}).value;
+            return appVersionPolicy(setting('min_app_build'), setting('app_update_url'));
+        });
+        res.json({ success: true, data });
+    } catch (e) {
+        res.status(500).json({ success: false, error: (console.error('[500]', e.message), 'Something went wrong. Please try again.') });
+    }
+});
+
 app.get('/game-state', checkGameReadiness, verifyToken, async (req, res) => {
     try {
         const userId = req.user.uid;
@@ -3241,6 +3260,10 @@ async function initConfig() {
         // Referral free bet. Read by utils/referralProcessor.js when a reward is
         // granted; falls back to 7 there too, so a missing key is never fatal.
         { key: 'free_bet_expiry_days', value: 7, description: 'Days a referral free bet stays usable after it is granted' },
+
+        // The "Update required" screen (GET /app-version, utils/appVersion.js).
+        { key: 'min_app_build', value: 0, description: 'Oldest app build number allowed to play; older installs are asked to update. 0 = no minimum. Raise it to a release\'s build number to make everyone move to it' },
+        { key: 'app_update_url', value: 'https://colorpool.com.ng', description: 'Where the Update button sends players. Must start with https://' },
 
         // Phase 5: Bonus Configurations
         { key: 'welcome_bonus_enabled', value: true, description: 'Enable Welcome Bonus for new users' },
