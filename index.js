@@ -30,6 +30,7 @@ const { referralsEnabled, referralRules, gameplayRequirement } = require("./util
 const { liveFreeBetKobo } = require("./utils/freeBet");
 const { awardBonus } = require("./utils/bonusProcessor");
 const { updateBonusProgressForRound, checkWithdrawalEligibility } = require("./utils/conversionProcessor");
+const { publicName } = require("./utils/publicName");
 
 // Force stable DNS for MongoDB Atlas
 dns.setServers(['8.8.8.8', '8.8.4.4']);
@@ -2009,18 +2010,6 @@ const mapTx = t => {
     };
 };
 
-// The name other players see. A name the player chose at sign-up is shown as it is.
-// Accounts made before sign-up asked for one carry the start of their email address
-// instead: that is cut to its first two letters, so no part of an address is published.
-const publicName = (name, email) => {
-    const n = typeof name === 'string' ? name.trim() : '';
-    if (!n || n === 'User' || n === 'Player') return 'Player';
-    const local = typeof email === 'string' ? email.split('@')[0].trim().toLowerCase() : '';
-    if (!n.includes('@') && n.toLowerCase() !== local) return n;
-    const bare = n.split('@')[0].trim();
-    return bare ? bare.slice(0, bare.length > 2 ? 2 : 1) + '***' : 'Player';
-};
-
 // What every player may see of someone else's win, and nothing more: no balance,
 // user id, reference or description. These are the fields the app's Top Wins card
 // reads, in this release and every earlier one.
@@ -2800,8 +2789,14 @@ app.get('/transactions', verifyToken, async (req, res) => {
     res.json({ success: true, data: txs.map(mapTx) });
 });
 
+// The Verify Fairness screen: any player can look up any finished round, so this
+// carries what checking the result needs (the seeds, the hash and the colour) and
+// nothing else: no player's name, id or stake, no house figures, no admin notes.
+// These are the fields the screen reads, in this release and every earlier one.
+const PUBLIC_ROUND_FIELDS = 'roundId createdAt winner winningColor serverSeed serverSeedHash clientSeed';
+
 app.get('/round/:roundId', verifyToken, async (req, res) => {
-    const r = await Round.findOne({ roundId: req.params.roundId });
+    const r = await Round.findOne({ roundId: req.params.roundId }).select('-_id ' + PUBLIC_ROUND_FIELDS).lean();
     res.json({ success: true, data: r });
 });
 

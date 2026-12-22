@@ -8,6 +8,7 @@ const { generateReferralCode } = require('../utils/referralHelper');
 const { liveFreeBetKobo } = require('../utils/freeBet');
 const { referralsEnabled, referralRules, gameplayRequirement, buildShareMessage } = require('../utils/referralConfig');
 const { testUserFor } = require('../utils/testAuth');
+const { publicName } = require('../utils/publicName');
 
 // Where a shared referral link points. This used to be https://colorpool.app,
 // a domain nobody owns - DNS has no record for it, so every link a player had
@@ -100,7 +101,10 @@ router.post('/validate', verifyToken, async (req, res) => {
             return res.status(400).json({ success: false, error: 'You cannot refer yourself' });
         }
 
-        res.json({ success: true, message: 'Valid referral code', referrerName: referrer.email.split('@')[0] });
+        // Any signed-in player can try codes here, so the inviter's name follows
+        // the same rule as Live Bets: never more than two letters of an email.
+        const referrerName = publicName(referrer.email ? referrer.email.split('@')[0] : '', referrer.email);
+        res.json({ success: true, message: 'Valid referral code', referrerName });
     } catch (error) {
         res.status(500).json({ success: false, error: (console.error('[500]', error.message), 'Something went wrong. Please try again.') });
     }
