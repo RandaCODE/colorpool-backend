@@ -2442,20 +2442,8 @@ app.post('/initialize-payment', checkFinancialReadiness, strictLimiter, verifyTo
         if (callbackUrl) initPayload.callback_url = callbackUrl;
         const r = await paystackAxios.post('/transaction/initialize', initPayload, { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` } });
 
-        const reference = r.data.data.reference;
-
-        // Notify Deposit Initiated
-        createNotification(io, {
-            uid: req.user.uid,
-            title: 'Deposit Initiated 💳',
-            body: `You have initiated a deposit of ₦${amount.toLocaleString()}. Please complete the payment.`,
-            type: 'deposit',
-            route: '/wallet',
-            category: 'finance',
-            icon: 'payments',
-            idempotencyKey: `dep_init_${reference}`
-        });
-
+        // No "Deposit Initiated" notification: nothing has been paid yet, and the
+        // player hears when the money arrives ("Deposit Successful") or fails.
         res.json({ success: true, data: r.data.data });
     } catch (e) { res.status(500).json({ success: false }); }
 });
