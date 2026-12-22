@@ -234,10 +234,10 @@ async function main() {
         c.check('transaction: free, stake recorded, cash balanceAfter unchanged',
             tx && tx.isFreeBet === true && tx.amount === -30000 && tx.balanceAfter === before.balance,
             tx && JSON.stringify({ isFreeBet: tx.isFreeBet, amount: tx.amount, balanceAfter: tx.balanceAfter }));
-        // Found in colorpool_test, which also shows it never went to Firestore.
-        const note = bet ? await waitForNotification({ uid: uidA, idempotencyKey: 'bet_' + bet.roundId + '_' + bet._id }) : null;
-        c.check('notification says it was a free bet', note && /^Your free bet of .300 on blue has been placed\.$/.test(note.body),
-            note ? note.body : 'no notification in colorpool_test');
+        // Bets send no "Bet Placed" notification: the notification centre is for
+        // deposits, withdrawals, messages and rewards. Give one the time it used to take.
+        const note = await waitForNotification({ uid: uidA, type: 'bet' }, 2000);
+        c.check('no "Bet Placed" notification', !note, note ? note.title + ': ' + note.body : '');
     });
 
     await runCase('[2] Ordinary bet of N200 on green, same player', [uidA], async c => {

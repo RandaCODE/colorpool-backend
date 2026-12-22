@@ -227,7 +227,6 @@ async function main() {
 
     const userDoc = uid => User.findOne({ userId: uid }).lean();
     const referralDoc = () => ReferralHistory.findOne({ referredUserId: uidR }).lean();
-    const naira = kobo => (kobo / 100).toLocaleString();
     // Bonus progress (and with it the turnover figure) is applied just after the commit.
     const afterTurnover = async (uid, was, expected) =>
         (await waitFor(async () => { const u = await userDoc(uid); return (u.totalWagered || 0) === (was || 0) + expected ? u : null; })) || userDoc(uid);
@@ -287,17 +286,10 @@ async function main() {
         check('history: losing free bets show no profit', hLost.length === 2 && hLost.every(t => t.payout === 0 && t.profit === 0),
             JSON.stringify(hLost.map(t => ({ payout: t.payout, profit: t.profit }))));
 
-        const winNote = freeWin ? await waitFor(() => note(uidA, 'win_' + round.roundId + '_' + freeWin._id)) : null;
-        check('win notification: a free bet, paying winnings only',
-            winNote && new RegExp('^Congratulations! Your free bet on ' + w + ' won\\. .' + naira(10000 * (m - 1)) + ' in winnings has been added to your balance\\.$').test(winNote.body),
-            winNote ? winNote.body : 'none');
-        const loser = freeLosers[0];
-        const lossNote = loser ? await waitFor(() => note(uidA, 'loss_' + round.roundId + '_' + loser._id)) : null;
-        check('loss notification says free bet', lossNote && lossNote.body === 'Your free bet on ' + loser.color + ' lost. The winning color was ' + w + '.',
-            lossNote ? lossNote.body : 'none');
-        const cashNote = cashWin ? await waitFor(() => note(uidA, 'win_' + round.roundId + '_' + cashWin._id)) : null;
-        check('cash win notification unchanged', cashNote && new RegExp('^Congratulations! Your bet on ' + w + ' won .' + naira(10000 * m) + '\\.$').test(cashNote.body),
-            cashNote ? cashNote.body : 'none');
+        // Bets send no notifications, won or lost: the notification centre is for
+        // deposits, withdrawals, messages and rewards. Give one the time it used to take.
+        const betNote = await waitFor(() => mongoose.connection.db.collection('test_notifications').findOne({ uid: uidA, type: 'bet' }), 3000);
+        check('no win or loss notifications for the round\'s bets', !betNote, betNote ? betNote.title + ': ' + betNote.body : '');
 
         const strangers = bets.filter(b => !tagRe.test(b.userId));
         check('only this test\'s bets in the round', strangers.length === 0, strangers.length);

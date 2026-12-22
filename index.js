@@ -1563,39 +1563,12 @@ async function finalizeRound(override = null) {
                     winsByUser.set(bet.userId, won);
                     winningBets.push({ bet, payoutKobo, event });
                     winningPlayers.push({ username: bet.username, userId: bet.userId, betAmount: bet.amount, winningAmount: payoutKobo });
-
-                    // Notify WIN (queued; sent only after the database commit)
-                    pendingNotifications.push({
-                        uid: bet.userId,
-                        title: 'You Won! 🏆',
-                        // For a free bet the amount is the winnings, which is all it pays.
-                        body: bet.isFreeBet
-                            ? `Congratulations! Your free bet on ${bet.color} won. ₦${(payoutKobo / 100).toLocaleString()} in winnings has been added to your balance.`
-                            : `Congratulations! Your bet on ${bet.color} won ₦${(payoutKobo / 100).toLocaleString()}.`,
-                        type: 'bet',
-                        priority: 'high',
-                        route: '/bet_history',
-                        payload: { roundId },
-                        category: 'game',
-                        icon: 'celebration',
-                        idempotencyKey: `win_${roundId}_${bet._id}`
-                    });
+                    // No "You Won" notification. The game screen shows the result, and
+                    // My Bets and the bet history in Me keep it; the notification centre
+                    // is for deposits, withdrawals, messages and rewards. It was also one
+                    // Firestore write per bet, every round.
                 } else {
                     losingPlayers.push({ username: bet.username, userId: bet.userId, color: bet.color, betAmount: bet.amount });
-
-                    // Notify LOSS (queued; sent only after the database commit)
-                    pendingNotifications.push({
-                        uid: bet.userId,
-                        title: 'Bet Result',
-                        body: `Your ${bet.isFreeBet ? 'free bet' : 'bet'} on ${bet.color} lost. The winning color was ${winner}.`,
-                        type: 'bet',
-                        priority: 'normal',
-                        route: '/bet_history',
-                        payload: { roundId },
-                        category: 'game',
-                        icon: 'info',
-                        idempotencyKey: `loss_${roundId}_${bet._id}`
-                    });
                 }
 
                 // Phase 2: Referral Gameplay Tracking. Only cash stakes count toward the
@@ -1772,8 +1745,8 @@ async function finalizeRound(override = null) {
             } catch (bonusErr) { console.error('Bonus progress update failed for round', roundId, bonusErr.message); }
         }
 
-        // Win/loss notifications, and those for any referral free bets granted in this
-        // round, go out only now that the payout is committed.
+        // Notifications for any referral free bets granted in this round go out only
+        // now that the payout is committed. Bets themselves send none.
         for (const n of pendingNotifications) createNotification(io, n);
 
         // The round's records are committed: its players re-read their bets and
@@ -2294,7 +2267,6 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
     try {
         let bal = 0; let betObj = null; let actualRoundId = targetRoundId;
         let freeBetBal = 0;
-        let betNotification = null;
         await session.withTransaction(async () => {
             // Secondary check within transaction scope for concurrent requests
             if (idempotencyKey) {
@@ -2383,21 +2355,12 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
             // The lock is enforced above against the database clock ($$NOW vs lockAtDate). Writing to the
             // shared ActiveRound document on every bet made all bets queue behind each other.
 
-            // Notify Bet Placed (queued; sent only after the commit)
-            betNotification = {
-                uid: req.user.uid,
-                title: 'Bet Placed',
-                body: `Your ${useFreeBet ? 'free bet' : 'bet'} of ₦${amount.toLocaleString()} on ${color} has been placed.`,
-                type: 'bet',
-                route: '/bet_history',
-                metadata: { roundId: actualRoundId, color, amount },
-                category: 'game',
-                idempotencyKey: idempotencyKey ? `notif_${idempotencyKey}` : `bet_${actualRoundId}_${betObj._id}`
-            };
+            // No "Bet Placed" notification: the bet shows at once in My Bets and on
+            // the game screen, and the notification centre is kept for deposits,
+            // withdrawals, messages and rewards.
         });
 
         if (betObj) {
-            if (betNotification) createNotification(io, betNotification);
             await broadcastInvalidation('pool', actualRoundId);
             // Added to the live pool totals (getRedisPools) only now that the bet is
             // committed. The key is kept for a day, long after its round. Before, one
