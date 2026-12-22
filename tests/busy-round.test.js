@@ -29,6 +29,9 @@
  * requirements are met becomes ready to convert and its player is told once;
  * hedging, free stakes alone, and expired or converted bonuses leave a bonus as
  * it was; each player's lifetime wagering grows by their cash stakes only.
+ * Names: the test players have an email and no chosen name, so Live Bets
+ * (bet_feed, new_bet, /all-bets) and the saved bets show only the first two
+ * letters of the email name, never the rest of it.
  *
  * A round is set aside and played again if a placement was turned away before
  * anything moved or a bet landed in a later round. Every document created for
@@ -261,6 +264,10 @@ async function main() {
         check('/all-bets lists the round\'s ' + plan.length + ' bets, the same for everyone',
             listed.status === 200 && (listed.body.data || []).length === plan.length && JSON.stringify(listed.body.data) === JSON.stringify(listedAgain.body.data),
             listed.status + ' ' + (listed.body.data || []).length);
+        const masked = tag.toLowerCase().slice(0, 2) + '***';
+        check('/all-bets shows each email name cut to two letters (' + masked + '), never the rest of it',
+            (listed.body.data || []).every(b => b.username === masked) && !JSON.stringify(listed.body.data || []).includes(tag.toLowerCase()),
+            JSON.stringify((listed.body.data || []).slice(0, 2).map(b => b.username)));
         // Proof that the totals are read from Redis: a test increment shows up.
         await redis.hIncrBy('pools:' + roundId, 'green', 100);
         let probed = null;
@@ -416,6 +423,19 @@ async function verifyMessages({ Bet, Transaction, roundId, w, plan, placedFrom, 
     check('new_bet: older installs still get it in full, at most 5 a second (' + newBetL.length + ' of ' + plan.length + ')',
         newBetL.length > 0 && newBetL.length <= 5 * feedW.length && newBetL.every(e => e.data.roundId === roundId && 'payout' in e.data),
         newBetL.length + ' over ' + feedW.length + ' flushes');
+
+    // The test players have no chosen name: their email name, the lower-case
+    // player id, must never reach another player.
+    const masked = tag.toLowerCase().slice(0, 2) + '***';
+    const emailName = tag.toLowerCase();
+    check('Live Bets names: bet_feed shows ' + masked + ', never the email name',
+        fed.length > 0 && fed.every(b => b.username === masked) && !JSON.stringify(fed).includes(emailName), JSON.stringify(fed.slice(0, 2).map(b => b.username)));
+    check('Live Bets names: older installs\' new_bet shows ' + masked + ' too',
+        newBetL.every(e => e.data.username === masked) && !JSON.stringify(newBetL.map(e => e.data)).includes(emailName),
+        JSON.stringify(newBetL.slice(0, 2).map(e => e.data.username)));
+    const stored = await Bet.find({ roundId }).select('username').lean();
+    check('Live Bets names: every bet is saved with the shortened name', stored.length === plan.length && stored.every(b => b.username === masked),
+        JSON.stringify(stored.slice(0, 2).map(b => b.username)));
 
     check('no players_online broadcasts, though four sockets connected', all.every(s => eventsOf(s, 'players_online').length === 0),
         JSON.stringify(all.map(s => eventsOf(s, 'players_online').length)));

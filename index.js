@@ -2353,9 +2353,10 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
             // name is the display name off the verified ID token, set when the
             // player chose a username at sign-up. It is a signed claim, not
             // something the request body can set, so it is safe to show to other
-            // players. The email prefix stays as the fallback for accounts made
-            // before sign-up asked for a name.
-            const username = req.user.name || req.user.email?.split('@')[0] || "User";
+            // players. Accounts made before sign-up asked for a name have only their
+            // email: everyone sees this name in Live Bets, so publicName cuts an
+            // email name to its first two letters.
+            const username = publicName(req.user.name || req.user.email?.split('@')[0], req.user.email);
             const tx = await Transaction.create([{
                 userId: req.user.uid,
                 username,
