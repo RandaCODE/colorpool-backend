@@ -56,8 +56,26 @@ async function writeKycReview(uid, review) {
     await records().updateOne({ _id: uid }, update);
 }
 
+// Personal details, which withdrawals are checked against. The same record
+// holds them, as in Firestore; no record reads as empty.
+async function getPayoutProfile(uid) {
+    const d = await records().findOne({ _id: uid }) || {};
+    const s = v => (typeof v === 'string' ? v : '');
+    return { firstName: s(d.firstName), lastName: s(d.lastName), dob: s(d.dob) };
+}
+
+// Firestore's set(..., { merge: true }) creates the record if it is missing.
+async function writePayoutLock(uid, identity) {
+    const d = await records().findOne({ _id: uid });
+    if (d && d.failWrites) throw new Error('14 UNAVAILABLE: test KYC store write failure');
+    const set = identity
+        ? { firstName: identity.firstName, lastName: identity.lastName, dob: identity.dob, nameLocked: true }
+        : { nameLocked: false };
+    await records().updateOne({ _id: uid }, { $set: { uid, ...set } }, { upsert: true });
+}
+
 require.cache[storePath] = {
     id: storePath, filename: storePath, loaded: true,
-    exports: { KYC_STATUSES, listKyc, getKyc, writeKycReview, shapeKycRecord, sortKycRecords }
+    exports: { KYC_STATUSES, listKyc, getKyc, writeKycReview, shapeKycRecord, sortKycRecords, getPayoutProfile, writePayoutLock }
 };
 console.log('[test kyc] KYC records come from colorpool_test.test_kyc, not Firestore');

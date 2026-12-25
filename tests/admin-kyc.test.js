@@ -101,6 +101,7 @@ async function main() {
     server = spawn(process.execPath, [
         '-r', path.join(__dirname, 'notifications-stub.preload.cjs'),
         '-r', path.join(__dirname, 'kyc-store-stub.preload.cjs'),
+        '-r', path.join(__dirname, 'bank-lookup-stub.preload.cjs'),
         'index.js'
     ], {
         cwd: BACKEND,
@@ -145,7 +146,9 @@ async function main() {
 
     console.log('\n  [2] Approve');
     const w0 = await tryWithdraw(k1);
-    check('before: withdrawal refused for KYC', w0.status === 403 && /KYC/.test(w0.body.error || ''), w0.status + ' ' + JSON.stringify(w0.body));
+    // No identity check below ₦10m withdrawn in total (tests/withdrawal-rules.test.js):
+    // the first rule in the way is wagering.
+    check('before: not refused for KYC (next rule: wagering)', w0.status === 403 && /wager/i.test(w0.body.error || '') && w0.body.status !== 'ID_REQUIRED' && !/KYC|identity/i.test(w0.body.error || ''), w0.status + ' ' + JSON.stringify(w0.body));
     const r2 = await asAdmin('POST', '/admin/kyc/' + k1 + '/approve');
     check('accepted', r2.status === 200 && r2.body.success === true && r2.body.data.kycStatus === 'verified', r2.status + ' ' + JSON.stringify(r2.body));
     check('game record verified', (await mongoStatus(k1)) === 'verified', await mongoStatus(k1));

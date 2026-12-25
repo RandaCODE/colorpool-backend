@@ -34,6 +34,8 @@ const { publicName } = require("./utils/publicName");
 const { appVersionPolicy } = require("./utils/appVersion");
 const { LAGOS_TZ, startOfLagosDay } = require("./utils/lagosTime");
 const kycStore = require("./utils/kycStore");
+const payoutRules = require("./utils/payoutIdentity");
+const bankLookup = require("./utils/bankLookup");
 
 // Force stable DNS for MongoDB Atlas
 dns.setServers(['8.8.8.8', '8.8.4.4']);
@@ -363,6 +365,24 @@ const strictLimiter = rateLimit({
     message: { success: false, error: "Rate limit exceeded, please try again later." }
 });
 
+// Checks of a bank account (POST /payout/verify-account and POST /withdraw):
+// at most 10 an hour per player, shared, so they cannot be used to look up
+// strangers' names and do not use up Paystack's limits. Counted only once a
+// request gets as far as the check, so a withdrawal refused for something else
+// (balance, wagering) does not use one up. Keyed by player, not token, since a
+// token changes every hour.
+const BANK_CHECKS_PER_HOUR = 10;
+const BANK_CHECK_LIMIT_ERROR = "Too many tries with bank accounts. Please wait an hour and try again.";
+async function bankCheckAllowed(uid) {
+    if (!pubClient.isOpen || !pubClient.isReady) throw new Error("Rate limiting service unavailable (Redis disconnected)");
+    const key = 'ratelimit:bankcheck:' + uid;
+    const n = await pubClient.incr(key);
+    if (n === 1) await pubClient.expire(key, 3600);
+    // A key left without an expiry (the expire above failed) would block for good.
+    else if (n > BANK_CHECKS_PER_HOUR && (await pubClient.ttl(key)) < 0) await pubClient.expire(key, 3600);
+    return n <= BANK_CHECKS_PER_HOUR;
+}
+
 // Error listeners to capture and log any Redis client exceptions
 [pubClient, subClient, stateSubClient].forEach(client => {
     client.on('error', (err) => console.error("❌ Redis Client Exception:", err));
@@ -654,6 +674,12 @@ const schemas = {
             bankCode: Joi.string().required(),
             accountName: Joi.string().required()
         }).required()
+    }),
+    verifyAccount: Joi.object({
+        accountNumber: Joi.string().pattern(/^\d+$/).min(10).max(10).required(),
+        // Paystack's codes are digits, and a few have letters too.
+        bankCode: Joi.string().pattern(/^[0-9A-Za-z]+$/).max(12).required(),
+        bankName: Joi.string().max(100).allow('').optional()
     }),
     deposit: Joi.object({
         email: Joi.string().email().required(),
@@ -2846,10 +2872,12 @@ app.post('/claim-bonus', verifyToken, async (req, res) => {
 
 app.post('/withdraw', checkFinancialReadiness, strictLimiter, verifyToken, validate(schemas.withdraw), async (req, res) => {
     const kobo = Math.floor(req.body.amount * 100);
+    const bank = req.body.bankDetails;
     const session = await mongoose.startSession();
     try {
-        // Phase 8: Withdrawal Eligibility Check
-        const eligibility = await checkWithdrawalEligibility(req.user.uid);
+        // Phase 8: Withdrawal Eligibility Check. The amount counts: the ID check
+        // is needed only once total withdrawals reach ₦10m (by default).
+        const eligibility = await checkWithdrawalEligibility(req.user.uid, kobo);
         if (!eligibility.eligible) {
             return res.status(403).json({
                 success: false,
@@ -2859,7 +2887,24 @@ app.post('/withdraw', checkFinancialReadiness, strictLimiter, verifyToken, valid
             });
         }
 
+        // Who the money goes to: the bank's name for the account against the
+        // player's name and age (utils/payoutIdentity.js). The name the app
+        // sent is kept only if the bank cannot be asked.
+        const player = await User.findOne({ userId: req.user.uid }).select('userId balance payoutIdentity payoutAccount').lean();
+        if (!player) return res.status(404).json({ success: false, error: 'Player not found' });
+        // Both checked again, atomically, when the money is taken below; here so
+        // the bank is not asked about a withdrawal that cannot go ahead.
+        if (!(player.balance >= kobo)) return res.status(400).json({ success: false, error: 'Insufficient funds' });
+        if (await Transaction.exists({ userId: req.user.uid, type: 'withdrawal', status: 'pending' })) {
+            return res.status(400).json({ success: false, error: "You already have a withdrawal waiting for review." });
+        }
+        if (!(await bankCheckAllowed(req.user.uid))) return res.status(429).json({ success: false, error: BANK_CHECK_LIMIT_ERROR });
+        const check = await payoutRules.checkPayoutAccount(player, bank);
+        if (!check.ok) return res.status(check.httpStatus).json({ success: false, error: check.error, status: check.status, data: check.data });
+        if (check.nameCheck === 'unchecked') console.warn('[withdraw] the bank could not be asked who owns the account; left for the admin to check:', check.lookup.reason);
+
         let tx = null;
+        let balanceAfter = null;
         await session.withTransaction(async () => {
             const pending = await Transaction.findOne({ userId: req.user.uid, type: 'withdrawal', status: 'pending' }).session(session).select('_id');
             if (pending) throw new Error("You already have a withdrawal waiting for review.");
@@ -2872,7 +2917,12 @@ app.post('/withdraw', checkFinancialReadiness, strictLimiter, verifyToken, valid
             if (sharedAccount) throw new Error("This bank account is already linked to another player. Please contact support.");
             const u = await User.findOneAndUpdate({ userId: req.user.uid, balance: { $gte: kobo } }, { $inc: { balance: -kobo } }, { session, new: true });
             if (!u) throw new Error("Insufficient funds");
-            const resTx = await Transaction.create([{ userId: req.user.uid, type: 'withdrawal', amount: -kobo, balanceAfter: u.balance, status: 'pending', bankDetails: req.body.bankDetails }], { session });
+            balanceAfter = u.balance;
+            const resTx = await Transaction.create([{
+                userId: req.user.uid, type: 'withdrawal', amount: -kobo, balanceAfter: u.balance, status: 'pending',
+                bankDetails: { accountNumber: bank.accountNumber, bankName: bank.bankName, bankCode: bank.bankCode, accountName: check.accountName, nameCheck: check.nameCheck },
+                payoutIdentity: { firstName: check.identity.firstName, lastName: check.identity.lastName, dob: check.identity.dob }
+            }], { session });
             tx = resTx[0];
 
             // Notify Withdrawal Submitted
@@ -2888,10 +2938,60 @@ app.post('/withdraw', checkFinancialReadiness, strictLimiter, verifyToken, valid
                 idempotencyKey: `with_submit_${tx._id}`
             });
         });
+        // Kept so the next check of this account reuses the bank's answer.
+        User.updateOne({ userId: req.user.uid }, { $set: { payoutAccount: payoutRules.savedAccountFrom(bank, check) } })
+            .catch(err => console.error('[withdraw] could not save the checked account:', err.message));
+        // The wallet shows the money taken without a reload.
+        io.to(req.user.uid).emit("balance_update", { balance: balanceAfter / 100 });
         adminIo.emit("new_withdrawal", mapTx(tx));
         adminIo.emit("stats_update");
-        res.json({ success: true });
+        res.json({ success: true, data: { balance: balanceAfter / 100, nameCheck: check.nameCheck, accountName: check.accountName } });
     } catch (e) { res.status(400).json({ success: false, error: e.message }); } finally { session.endSession(); }
+});
+
+// The banks the app offers for withdrawals: Paystack's own list, so each code
+// is the one the account check expects. banks is null when Paystack cannot be
+// asked; the app then keeps its built-in list.
+app.get('/payout/banks', strictLimiter, verifyToken, async (req, res) => {
+    let banks = null;
+    try { banks = await bankLookup.listBanks(); }
+    catch (e) { console.error('[payout/banks]', e.message); }
+    res.json({ success: true, data: { banks } });
+});
+
+// Checks a withdrawal account before the app saves it: asks the bank who owns
+// it and compares that with the player's name (utils/payoutIdentity.js), so
+// the player sees the bank's name, and a wrong account is caught at once
+// rather than at the first withdrawal.
+app.post('/payout/verify-account', checkFinancialReadiness, strictLimiter, verifyToken, validate(schemas.verifyAccount), async (req, res) => {
+    try {
+        const player = await User.findOne({ userId: req.user.uid }).select('userId payoutIdentity payoutAccount').lean();
+        if (!player) return res.status(404).json({ success: false, error: 'Player not found' });
+        if (!(await bankCheckAllowed(req.user.uid))) return res.status(429).json({ success: false, error: BANK_CHECK_LIMIT_ERROR });
+        const bank = { accountNumber: req.body.accountNumber, bankCode: req.body.bankCode, bankName: req.body.bankName || '', accountName: '' };
+        const check = await payoutRules.checkPayoutAccount(player, bank);
+        if (!check.ok) return res.status(check.httpStatus).json({ success: false, error: check.error, status: check.status, data: check.data });
+        await User.updateOne({ userId: req.user.uid }, { $set: { payoutAccount: payoutRules.savedAccountFrom(bank, check) } });
+        const messages = {
+            match: null,
+            partial: "The bank's name for this account only partly matches yours. You can still use it, but we'll check your withdrawals to it by hand first.",
+            unchecked: "We couldn't reach the bank to check the name just now. You can save the account, and we'll check it before paying you."
+        };
+        res.json({
+            success: true,
+            data: {
+                // The bank's name; the player's own name when the bank could not be asked.
+                accountName: check.accountName,
+                nameCheck: check.nameCheck,
+                playerName: `${check.identity.firstName} ${check.identity.lastName}`,
+                nameLocked: check.identity.locked,
+                message: messages[check.nameCheck]
+            }
+        });
+    } catch (e) {
+        console.error('[payout/verify-account]', e.message);
+        res.status(500).json({ success: false, error: 'Could not check the account. Please try again.' });
+    }
 });
 
 // =======================
@@ -3088,15 +3188,29 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
     // money had been returned.
     let notification = null;
     let refunded = null;
+    let locked = null;
     try {
         await session.withTransaction(async () => {
-            notification = null; refunded = null; // a retried transaction starts again
+            notification = null; refunded = null; locked = null; // a retried transaction starts again
             const tx = await Transaction.findById(transactionId).session(session);
             if (!tx || tx.type !== 'withdrawal' || tx.status !== 'pending') throw new Error("Invalid transaction");
 
             if (action === 'approve') {
                 tx.status = 'success';
                 await User.findOneAndUpdate({ userId: tx.userId }, { $inc: { totalWithdrawn: Math.abs(tx.amount) } }, { session });
+                // The first approved withdrawal locks the name and date of birth
+                // it was checked against (utils/payoutIdentity.js). Withdrawals
+                // from before the check carry none, and lock nothing.
+                const id = tx.payoutIdentity;
+                if (id && id.firstName && id.lastName) {
+                    const identity = { firstName: id.firstName, lastName: id.lastName, dob: id.dob || '' };
+                    const u = await User.findOneAndUpdate(
+                        { userId: tx.userId, 'payoutIdentity.lockedAt': null },
+                        { $set: { payoutIdentity: { ...identity, lockedAt: new Date() } } },
+                        { session }
+                    );
+                    if (u) locked = { uid: tx.userId, identity };
+                }
 
                 notification = {
                     uid: tx.userId,
@@ -3136,6 +3250,10 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
         if (notification) createNotification(io, notification);
         // The refunded money shows in the player's wallet without a reload.
         if (refunded) io.to(refunded.userId).emit("balance_update", { balance: refunded.balance / 100 });
+        // So the app shows the name as fixed. The lock itself is on the game
+        // record above; this copy is only for display, so a failure is logged.
+        if (locked) kycStore.writePayoutLock(locked.uid, locked.identity)
+            .catch(err => console.error('[admin/withdrawal-action] could not mark the name as locked in Firestore:', err.message));
         invalidateAdminStats();
         adminIo.emit("stats_update");
         res.json({ success: true });
@@ -3197,6 +3315,23 @@ app.post('/admin/user/toggle-flag', verifyAdmin, async (req, res) => {
 
         res.json({ success: true, isFlagged: user.isFlagged });
     } catch (e) { res.status(500).json({ success: false }); }
+});
+
+// Support: lets a player whose name was locked by an approved withdrawal
+// change it again, for example after a name change. Their next approved
+// withdrawal locks the name it was checked against.
+app.post('/admin/user/unlock-payout-name', verifyAdmin, async (req, res) => {
+    try {
+        if (typeof req.body.userId !== 'string' || !req.body.userId) return res.status(400).json({ success: false, error: 'userId is required' });
+        const r = await User.updateOne({ userId: req.body.userId }, { $set: { 'payoutIdentity.lockedAt': null } });
+        if (!r.matchedCount) return res.status(404).json({ success: false, error: 'Player not found' });
+        try { await kycStore.writePayoutLock(req.body.userId, null); }
+        catch (err) { console.error('[admin/unlock-payout-name] could not mark the name as unlocked in Firestore:', err.message); }
+        res.json({ success: true });
+    } catch (e) {
+        console.error('[admin/unlock-payout-name]', e.message);
+        res.status(500).json({ success: false, error: 'Could not unlock the name. Please try again.' });
+    }
 });
 
 // Identity checks (KYC). The submissions are in Firestore (utils/kycStore.js);

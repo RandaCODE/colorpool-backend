@@ -88,4 +88,24 @@ async function writeKycReview(uid, review) {
     });
 }
 
-module.exports = { KYC_STATUSES, listKyc, getKyc, writeKycReview, shapeKycRecord, sortKycRecords };
+// The name and date of birth from Personal details, which a withdrawal is
+// checked against until they are locked (utils/payoutIdentity.js). Empty for a
+// player with no record.
+async function getPayoutProfile(uid) {
+    const doc = await users().doc(uid).get();
+    const d = doc.exists ? doc.data() : {};
+    return { firstName: text(d.firstName) || '', lastName: text(d.lastName) || '', dob: text(d.dob) || '' };
+}
+
+// identity: { firstName, lastName, dob } once a withdrawal to that name is
+// approved, so the app shows them as fixed; null when support unlocks them.
+// Merged, so the rest of the record is left as it is.
+async function writePayoutLock(uid, identity) {
+    if (identity) {
+        await users().doc(uid).set({ firstName: identity.firstName, lastName: identity.lastName, dob: identity.dob, nameLocked: true }, { merge: true });
+    } else {
+        await users().doc(uid).set({ nameLocked: false }, { merge: true });
+    }
+}
+
+module.exports = { KYC_STATUSES, listKyc, getKyc, writeKycReview, shapeKycRecord, sortKycRecords, getPayoutProfile, writePayoutLock };

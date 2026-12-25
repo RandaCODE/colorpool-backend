@@ -1,5 +1,6 @@
 const { User, Bonus, Campaign, Config, Transaction } = require('../models');
 const { createNotification } = require('./notificationHelper');
+const { idCheckStatus, idCheckRefusal } = require('./payoutIdentity');
 const mongoose = require('mongoose');
 const crypto = require('crypto');
 
@@ -129,16 +130,27 @@ const updateBonusProgressForRound = async (io, stakes, session = null) => {
 
 /**
  * Validates if a user is eligible to withdraw.
+ *
+ * amountKobo: the withdrawal being asked for, or 0 to ask whether the player
+ * can withdraw at all. The ID check (KYC) is needed only once the player's
+ * total withdrawals reach a set amount, ₦10m by default, so the amount decides
+ * whether this one needs it (utils/payoutIdentity.js). Who the money may go to
+ * is checked separately, in POST /withdraw.
+ *
+ * Every answer carries idCheck: { fromNaira, withdrawnNaira, kycStatus,
+ * required, reached }, which the app shows.
  */
-const checkWithdrawalEligibility = async (userId) => {
+const checkWithdrawalEligibility = async (userId, amountKobo = 0) => {
     try {
         const user = await User.findOne({ userId });
         if (!user) return { eligible: false, status: 'NOT_ELIGIBLE', reason: 'User not found' };
 
         // 1. Account & Security Checks
         if (user.isFlagged) return { eligible: false, status: 'LOCKED', reason: 'Account flagged for review' };
-        if (user.kycStatus !== 'verified') return { eligible: false, status: 'PENDING_VERIFICATION', reason: 'KYC verification required' };
         if (user.isWithdrawalRestricted) return { eligible: false, status: 'LOCKED', reason: user.withdrawalRestrictionReason || 'Withdrawal restricted' };
+        const idCheck = await idCheckStatus(user, amountKobo);
+        const idRefusal = idCheckRefusal(idCheck);
+        if (idRefusal) return { ...idRefusal, idCheck };
 
         // 2. Active Bonus Constraints
         const lockedBonuses = await Bonus.find({
@@ -156,7 +168,8 @@ const checkWithdrawalEligibility = async (userId) => {
                 eligible: false,
                 status: 'LOCKED',
                 reason: 'Active bonuses must be completed or converted before withdrawal.',
-                details: { activeBonuses: lockedBonuses.length }
+                details: { activeBonuses: lockedBonuses.length },
+                idCheck
             };
         }
 
@@ -169,11 +182,12 @@ const checkWithdrawalEligibility = async (userId) => {
                 eligible: false,
                 status: 'NOT_ELIGIBLE',
                 reason: `Minimum wagering not met. You must wager at least ₦${(requiredTurnover / 100).toLocaleString()} before withdrawing.`,
-                details: { achieved: user.totalWagered / 100, required: requiredTurnover / 100 }
+                details: { achieved: user.totalWagered / 100, required: requiredTurnover / 100 },
+                idCheck
             };
         }
 
-        return { eligible: true, status: 'ELIGIBLE', reason: 'Eligible for withdrawal' };
+        return { eligible: true, status: 'ELIGIBLE', reason: 'Eligible for withdrawal', idCheck };
     } catch (error) {
         return { eligible: false, status: 'NOT_ELIGIBLE', reason: 'Eligibility check failed' };
     }

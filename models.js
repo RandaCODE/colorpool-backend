@@ -131,6 +131,25 @@ const userSchema = new mongoose.Schema({
   totalWagered: { type: Number, default: 0 }, // Total global wager volume (Kobo)
   isWithdrawalRestricted: { type: Boolean, default: false },
   withdrawalRestrictionReason: { type: String },
+  // The name and date of birth withdrawals are checked against, locked when an
+  // admin approves the player's first withdrawal (utils/payoutIdentity.js).
+  // Until then they come from Personal details in the app.
+  payoutIdentity: {
+    firstName: String,
+    lastName: String,
+    dob: String,
+    lockedAt: { type: Date, default: null }
+  },
+  // The bank's answer for the last account the player checked, reused for a
+  // week so saving an account and withdrawing to it asks the bank once.
+  payoutAccount: {
+    accountNumber: String,
+    bankCode: String,
+    bankName: String,
+    accountName: String,          // as the bank gives it
+    nameCheck: String,            // 'match' | 'partial' | 'unchecked'
+    checkedAt: Date
+  },
   stats: {
     totalBets: { type: Number, default: 0 },
     totalWins: { type: Number, default: 0 }
@@ -221,7 +240,20 @@ const transactionSchema = new mongoose.Schema({
     accountNumber: String,
     bankName: String,
     bankCode: String,
-    accountName: String
+    // On a withdrawal: the bank's name for the account when it could be asked,
+    // otherwise what the app sent.
+    accountName: String,
+    // How that name compared with the player's (utils/payoutIdentity.js):
+    // 'match', 'partial' (for the admin to decide) or 'unchecked' (the bank
+    // could not be asked). Missing on withdrawals made before the check.
+    nameCheck: String
+  },
+  // The name and date of birth a withdrawal was checked against. Approving it
+  // locks them on the player if they are not locked yet.
+  payoutIdentity: {
+    firstName: String,
+    lastName: String,
+    dob: String
   },
   // Game Context
   roundId: { type: String, index: true },
