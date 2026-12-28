@@ -3054,6 +3054,9 @@ app.post('/payout/verify-account', checkFinancialReadiness, strictLimiter, verif
         const bank = { accountNumber: req.body.accountNumber, bankCode: req.body.bankCode, bankName: req.body.bankName || '', accountName: '' };
         const check = await payoutRules.checkPayoutAccount(player, bank);
         if (!check.ok) return res.status(check.httpStatus).json({ success: false, error: check.error, status: check.status, data: check.data });
+        // Paystack's own reason (a limit, a key problem, the bank not answering)
+        // goes to the server log; the player only sees that the bank could not be asked.
+        if (check.nameCheck === 'unchecked') console.warn('[payout/verify-account] the bank could not be asked who owns the account:', check.lookup && check.lookup.reason);
         await User.updateOne({ userId: req.user.uid }, { $set: { payoutAccount: payoutRules.savedAccountFrom(bank, check) } });
         const messages = {
             match: null,
