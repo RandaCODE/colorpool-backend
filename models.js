@@ -315,6 +315,27 @@ transactionSchema.index(
   }
 );
 
+// Money the owner takes out of the Paystack balance into the business's own
+// bank account (utils/ownerPayouts.js). The account comes from the server's
+// settings, never from the admin app. Kept apart from players' transactions,
+// so no player figure counts it.
+const ownerPayoutSchema = new mongoose.Schema({
+  amount: { type: Number, required: true }, // KOBO
+  notes: String,
+  destination: { bankCode: String, bankName: String, accountNumber: String, accountName: String },
+  // The figures the amount was checked against when it was asked for (kobo).
+  checkedAgainst: { paystackBalance: Number, owedToPlayers: Number, available: Number },
+  requestedBy: { uid: String, name: String },
+  // true while not finished; a unique index lets only one be open at a time.
+  open: { type: Boolean, default: undefined },
+  bankPayout: { type: bankPayoutSchema, required: true },
+  createdAt: { type: Date, default: Date.now }
+});
+ownerPayoutSchema.index({ open: 1 }, { unique: true, partialFilterExpression: { open: true } });
+ownerPayoutSchema.index({ 'bankPayout.references': 1 });
+ownerPayoutSchema.index({ 'bankPayout.state': 1, 'bankPayout.updatedAt': 1 });
+ownerPayoutSchema.index({ createdAt: -1 });
+
 const roundSchema = new mongoose.Schema({
   roundId: { type: String, unique: true, index: true },
   winner: String, // Keeping existing field
@@ -442,6 +463,7 @@ module.exports = {
   Bonus: mongoose.model('Bonus', bonusSchema),
   ReferralHistory: mongoose.model('ReferralHistory', referralHistorySchema),
   ReferralTransaction: mongoose.model('ReferralTransaction', referralTransactionSchema),
+  OwnerPayout: mongoose.model('OwnerPayout', ownerPayoutSchema),
   SupportTicket,
   TicketMessage,
   AdminNote

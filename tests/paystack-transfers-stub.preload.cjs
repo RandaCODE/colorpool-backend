@@ -17,6 +17,7 @@
  *     initiate   'pending' (default) | 'success' | 'otp' | 'failed' | 'refuse'
  *                | 'timeout_made' (made, but no answer) | 'timeout_lost' (not made, no answer)
  *     verify     'ok' (default) | 'down'
+ *     balance    kobo in the balance (default 0), or 'down'
  *
  * A reference it has seen is refused as a duplicate, as Paystack does. A test
  * plays Paystack finishing a transfer by changing its status in the
@@ -88,9 +89,16 @@ async function verifyTransfer(reference) {
     return { found: true, status: t.status, amount: t.amount, currency: 'NGN', transferCode: t.transferCode, reason: t.failure || '' };
 }
 
+async function getBalance() {
+    await log('balance', null, null);
+    const b = (await mode()).balance;
+    if (b === 'down') return { ok: false, message: 'test: Paystack could not be reached' };
+    return { ok: true, balance: Number.isSafeInteger(b) ? b : 0 };
+}
+
 require.cache[modulePath].exports = {
     ...real,
     isConfigured: () => true,
-    createRecipient, initiateTransfer, finalizeTransfer, verifyTransfer
+    createRecipient, initiateTransfer, finalizeTransfer, verifyTransfer, getBalance
 };
 console.log('[test paystack] payouts go to colorpool_test.test_paystack_transfers, not Paystack');

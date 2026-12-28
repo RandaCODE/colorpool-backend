@@ -37,6 +37,7 @@ const kycStore = require("./utils/kycStore");
 const payoutRules = require("./utils/payoutIdentity");
 const bankLookup = require("./utils/bankLookup");
 const payouts = require("./utils/payouts");
+const ownerPayouts = require("./utils/ownerPayouts");
 
 // Force stable DNS for MongoDB Atlas
 dns.setServers(['8.8.8.8', '8.8.4.4']);
@@ -637,6 +638,7 @@ const io = new Server(server, {
 const adminIo = io.of("/admin");
 // Automatic payouts tell the player and the admin app as they go.
 payouts.init({ io, adminIo, createNotification, invalidateAdminStats });
+ownerPayouts.init({ adminIo });
 const supportIo = io.of("/support");
 const adminSupportIo = io.of("/admin/support");
 
@@ -706,6 +708,18 @@ const schemas = {
         // retry, check, mark_paid, otp: an approved one being paid (utils/payouts.js).
         action: Joi.string().valid('approve', 'reject', 'retry', 'check', 'mark_paid', 'otp').required(),
         notes: Joi.string().allow('').max(500),
+        otp: Joi.string().pattern(/^\d{4,8}$/).when('action', { is: 'otp', then: Joi.required(), otherwise: Joi.forbidden() })
+    }),
+    // The owner's money out of the Paystack balance (utils/ownerPayouts.js).
+    // Naira. No bank details: the account is fixed in the server's settings.
+    ownerWithdrawal: Joi.object({
+        amount: Joi.number().min(100).max(100000000).required(),
+        notes: Joi.string().allow('').max(300)
+    }),
+    ownerWithdrawalAction: Joi.object({
+        id: Joi.string().hex().length(24).required(),
+        action: Joi.string().valid('check', 'retry', 'otp', 'cancel').required(),
+        notes: Joi.string().allow('').max(300),
         otp: Joi.string().pattern(/^\d{4,8}$/).when('action', { is: 'otp', then: Joi.required(), otherwise: Joi.forbidden() })
     }),
     adjustBalance: Joi.object({
@@ -2656,14 +2670,17 @@ app.post('/paystack/webhook', checkFinancialReadiness, async (req, res) => {
         if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(401);
 
         const event = req.body?.event;
-        // A payout to a player (utils/payouts.js). As with a deposit, the body
-        // is only a hint: Paystack's own record of the transfer is what counts.
+        // A payout to a player (utils/payouts.js) or to the owner
+        // (utils/ownerPayouts.js). As with a deposit, the body is only a hint:
+        // Paystack's own record of the transfer is what counts.
         if (event === 'transfer.success' || event === 'transfer.failed' || event === 'transfer.reversed') {
             const transferRef = String(req.body?.data?.reference || '').trim();
+            const handler = ownerPayouts.isOwnerReference(transferRef) ? ownerPayouts
+                : payouts.isPayoutReference(transferRef) ? payouts : null;
             // Not one of ours (a transfer made in the Paystack dashboard, say).
-            if (!payouts.isPayoutReference(transferRef)) return res.sendStatus(200);
+            if (!handler) return res.sendStatus(200);
             try {
-                await payouts.refreshFromPaystack(transferRef, 'paystack');
+                await handler.refreshFromPaystack(transferRef, 'paystack');
             } catch (err) {
                 if (err.unreachable) {
                     console.error('[WEBHOOK] payout', transferRef, 'could not be checked with Paystack; Paystack will send it again:', err.message);
@@ -2726,7 +2743,11 @@ app.post('/paystack/transfer-approval', checkFinancialReadiness, async (req, res
                 return res.status(400).json({});
             }
         }
-        const decision = await payouts.approvalDecision(req.body);
+        // An owner withdrawal (utils/ownerPayouts.js) is confirmed on the same
+        // terms: the one this server is sending now, to the owner account in
+        // the server's settings.
+        const forOwner = payouts.transferRequestsIn(req.body).some(it => ownerPayouts.isOwnerReference(it.reference));
+        const decision = forOwner ? await ownerPayouts.approvalDecision(req.body) : await payouts.approvalDecision(req.body);
         if (!decision.approve) {
             console.warn('[transfer-approval] refused:', decision.reason);
             return res.status(400).json({});
@@ -3457,6 +3478,43 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
     } catch (e) { res.status(400).json({ success: false, error: e.message }); } finally { session.endSession(); }
 });
 
+// ---- Owner withdrawals (utils/ownerPayouts.js) ----
+// The owner's money out of the Paystack balance into the business's bank
+// account set in the server's settings (OWNER_PAYOUT_BANK_CODE,
+// OWNER_PAYOUT_ACCOUNT_NUMBER), never more than players are not owed.
+app.get('/admin/owner-withdrawals', verifyAdmin, async (req, res) => {
+    try {
+        res.json({ success: true, data: await ownerPayouts.overview() });
+    } catch (e) {
+        console.error('[admin/owner-withdrawals]', e.message);
+        res.status(500).json({ success: false, error: 'Could not load owner withdrawals. Please try again.' });
+    }
+});
+
+const ownerReply = (res, r) => (r.ok
+    ? res.json({ success: true, data: { state: r.state, message: r.message, withdrawal: r.withdrawal } })
+    : res.status(400).json({ success: false, error: r.error }));
+
+app.post('/admin/owner-withdrawal', verifyAdmin, validate(schemas.ownerWithdrawal), async (req, res) => {
+    try {
+        const by = { uid: req.user.uid, name: req.user.email || req.user.uid };
+        ownerReply(res, await ownerPayouts.request({ amount: Math.round(Number(req.body.amount) * 100), notes: req.body.notes, by }));
+    } catch (e) {
+        console.error('[admin/owner-withdrawal]', e.message);
+        res.status(500).json({ success: false, error: 'Could not start the owner withdrawal. Reload to see whether it was started.' });
+    }
+});
+
+app.post('/admin/owner-withdrawal-action', verifyAdmin, validate(schemas.ownerWithdrawalAction), async (req, res) => {
+    try {
+        const by = { uid: req.user.uid, name: req.user.email || req.user.uid };
+        ownerReply(res, await ownerPayouts.adminAction(req.body.id, req.body.action, { by, notes: req.body.notes, otp: req.body.otp }));
+    } catch (e) {
+        console.error('[admin/owner-withdrawal-action]', e.message);
+        res.status(500).json({ success: false, error: 'Something went wrong. Reload to see where it stands.' });
+    }
+});
+
 app.get('/admin/users', verifyAdmin, async (req, res) => {
     try {
         const page = Math.max(1, parseInt(req.query.page, 10) || 1);
@@ -3921,6 +3979,8 @@ if (MONGO_URI) {
                 // minutes, in case a webhook was missed (utils/payouts.js).
                 // PAYOUT_RECONCILE_MS changes how often (tests make it rare).
                 payouts.startReconciler({ everyMs: parseInt(process.env.PAYOUT_RECONCILE_MS || '', 10) || undefined });
+                // The same for owner withdrawals (utils/ownerPayouts.js).
+                ownerPayouts.startReconciler({ everyMs: parseInt(process.env.PAYOUT_RECONCILE_MS || '', 10) || undefined });
             } catch (bgErr) {
                 console.error("❌ [STARTUP BACKGROUND ERROR]", bgErr.stack || bgErr.message);
             }

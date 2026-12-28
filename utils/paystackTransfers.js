@@ -11,6 +11,7 @@
 //                                      pay twice.
 //   POST /transfer/finalize_transfer   the OTP, if the business has OTP on
 //   GET  /transfer/verify/:reference   what became of a transfer
+//   GET  /balance                      what is in the balance (owner withdrawals)
 //
 // Kept in its own module so the tests can put a stand-in in its place
 // (tests/paystack-transfers-stub.preload.cjs) and never call Paystack.
@@ -155,7 +156,25 @@ async function verifyTransfer(reference) {
     };
 }
 
+// What is in the Paystack balance now, in kobo (NGN). Resolves to
+// { ok: true, balance } or { ok: false, message }.
+async function getBalance() {
+    const key = secretKey();
+    if (!key) return { ok: false, message: notConfiguredMessage() };
+    try {
+        const r = await paystack.get('/balance', auth(key));
+        const rows = r.data && Array.isArray(r.data.data) ? r.data.data : [];
+        const ngn = rows.find(b => b && String(b.currency || '').toUpperCase() === 'NGN');
+        const balance = ngn ? Number(ngn.balance) : NaN;
+        if (r.data && r.data.status === true && Number.isSafeInteger(balance)) return { ok: true, balance };
+        return { ok: false, message: short(r.data && r.data.message) || 'Paystack answered without a naira balance' };
+    } catch (e) {
+        const a = answerOf(e);
+        return { ok: false, message: a.httpStatus ? `Paystack HTTP ${a.httpStatus}${short(a.body && a.body.message) ? ': ' + short(a.body.message) : ''}` : short(a.networkError) };
+    }
+}
+
 module.exports = {
-    isConfigured, createRecipient, initiateTransfer, finalizeTransfer, verifyTransfer,
+    isConfigured, createRecipient, initiateTransfer, finalizeTransfer, verifyTransfer, getBalance,
     classifyTransferAnswer, MOVING, DEAD
 };
