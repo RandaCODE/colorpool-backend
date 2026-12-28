@@ -45,6 +45,16 @@ const PORT = process.env.PORT || 3000;
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
 const MONGO_URI = process.env.MONGO_URI;
 const REDIS_URL = process.env.REDIS_URL || "redis://127.0.0.1:6379";
+// For logs: the scheme, host and port only. REDIS_URL usually carries the
+// password, and logs are kept and shown to anyone with access to them.
+function describeRedisUrl(url) {
+    try {
+        const u = new URL(url);
+        return `${u.protocol}//${u.hostname}${u.port ? ':' + u.port : ''}`;
+    } catch (e) {
+        return 'the configured Redis address';
+    }
+}
 
 if (!MONGO_URI) {
     console.error("❌ [STARTUP FATAL] MONGO_URI is missing from environment variables or .env file. Aborting startup.");
@@ -537,7 +547,7 @@ stateSubClient.on('reconnect', async () => {
 
 async function initRedis() {
     try {
-        console.log(`[STARTUP] Connecting Redis clients to ${REDIS_URL}...`);
+        console.log(`[STARTUP] Connecting Redis clients to ${describeRedisUrl(REDIS_URL)}...`);
         await pubClient.connect();
         await subClient.connect();
         await stateSubClient.connect();
