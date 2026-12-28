@@ -13,6 +13,9 @@
  * (tests/notifications-stub.preload.cjs, tests/kyc-store-stub.preload.cjs,
  * tests/bank-lookup-stub.preload.cjs). Signs in as admin with TEST_TOKEN_1,
  * marking TEST_UID_1 as an admin for the run and putting it back afterwards.
+ * Automatic payouts (Config auto_payout_enabled) are off for the run, so an
+ * approval marks a withdrawal as paid at once; tests/auto-payout.test.js
+ * covers them. The setting is put back afterwards.
  * Every document it made is deleted at the end; the database is not dropped.
  *
  *     node tests/withdrawal-rules.test.js
@@ -42,6 +45,7 @@ let server = null;
 let logFd = null;
 let targetConfirmed = false;
 let adminBefore;
+let payoutSettingBefore;
 let failures = 0;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -102,6 +106,8 @@ async function main() {
 
     adminBefore = await User.findOne({ userId: ADMIN_UID }).select('isAdmin').lean();
     await User.updateOne({ userId: ADMIN_UID }, { $set: { isAdmin: true } }, { upsert: true });
+    payoutSettingBefore = await db.collection('configs').findOne({ key: 'auto_payout_enabled' });
+    await db.collection('configs').updateOne({ key: 'auto_payout_enabled' }, { $set: { value: false } }, { upsert: true });
 
     logFd = fs.openSync(LOG, 'w');
     server = spawn(process.execPath, [
@@ -284,6 +290,11 @@ async function cleanup() {
     }
     await db.collection('test_bank_accounts').deleteMany({ _id: { $in: bankKeys } });
     await db.collection('test_bank_lookups').deleteMany({ key: { $in: bankKeys } });
+    if (payoutSettingBefore !== undefined) {
+        const configs = db.collection('configs');
+        if (payoutSettingBefore === null) await configs.deleteOne({ key: 'auto_payout_enabled' });
+        else await configs.updateOne({ key: 'auto_payout_enabled' }, { $set: { value: payoutSettingBefore.value } });
+    }
     if (adminBefore !== undefined) {
         const users = db.collection('users');
         if (adminBefore === null) await users.deleteOne({ userId: ADMIN_UID });

@@ -214,6 +214,35 @@ betSchema.index({ userId: 1, time: -1 });
 betSchema.index({ roundId: 1, settled: 1 });
 betSchema.index({ outboxStatus: 1 });
 
+// A withdrawal's payment into the player's bank (utils/payouts.js explains
+// the states). v counts the changes, so two updates can never both act on the
+// same version. references keeps every Paystack reference used for it, so a
+// late webhook for an earlier attempt still finds the withdrawal.
+const bankPayoutEventSchema = new mongoose.Schema({
+  at: Date,
+  by: String,      // an admin's uid, 'paystack' or 'server'
+  byName: String,  // the admin's email, for reading
+  event: String,
+  note: String
+}, { _id: false });
+
+const bankPayoutSchema = new mongoose.Schema({
+  state: String,
+  v: Number,
+  attempt: Number,
+  reference: String,
+  references: { type: [String], default: undefined },
+  recipientCode: String,
+  transferCode: String,
+  paystackStatus: String,
+  message: String,   // Paystack's last word on a problem, for the admin
+  alert: String,     // something an admin must look at in Paystack
+  sentAt: Date,
+  paidAt: Date,
+  updatedAt: Date,
+  history: { type: [bankPayoutEventSchema], default: undefined }
+}, { _id: false });
+
 const transactionSchema = new mongoose.Schema({
   userId: { type: String, required: true, index: true },
   // type: 'bet', 'win', 'deposit', 'withdrawal', 'bonus'
@@ -228,7 +257,9 @@ const transactionSchema = new mongoose.Schema({
   description: { type: String },
   // 'rejected': a withdrawal an admin turned down (its money is refunded in a
   // separate 'refund' row). Without it in this list the reject could not be saved.
-  status: { type: String, enum: ['pending', 'success', 'failed', 'rejected'], default: 'success' },
+  // 'processing': a withdrawal an admin approved whose money is on its way
+  // through Paystack (utils/payouts.js); 'success' once it has arrived.
+  status: { type: String, enum: ['pending', 'processing', 'success', 'failed', 'rejected'], default: 'success' },
   // Set by the admin routes: who approved or rejected a withdrawal, or made a
   // balance adjustment, when, and the note they gave. Without these fields
   // Mongoose dropped the values silently.
@@ -255,6 +286,10 @@ const transactionSchema = new mongoose.Schema({
     lastName: String,
     dob: String
   },
+  // On a withdrawal an admin has acted on: the payment into the player's bank
+  // through Paystack (utils/payouts.js), and every step of it for the audit
+  // trail. Absent on everything else, bets included.
+  bankPayout: { type: bankPayoutSchema, default: undefined },
   // Game Context
   roundId: { type: String, index: true },
   winningColor: { type: String },
@@ -266,6 +301,10 @@ const transactionSchema = new mongoose.Schema({
 transactionSchema.index({ userId: 1, createdAt: -1 });
 transactionSchema.index({ status: 1, type: 1 });
 transactionSchema.index({ 'bankDetails.accountNumber': 1, type: 1 }, { sparse: true });
+// Finding a withdrawal from a Paystack reference (webhooks, approval requests),
+// and the ones still on their way (utils/payouts.js reconcileOnce).
+transactionSchema.index({ 'bankPayout.references': 1 }, { sparse: true });
+transactionSchema.index({ 'bankPayout.state': 1, 'bankPayout.updatedAt': 1 }, { sparse: true });
 transactionSchema.index(
   { userId: 1, idempotencyKey: 1 },
   {

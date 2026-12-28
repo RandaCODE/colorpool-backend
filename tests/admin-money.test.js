@@ -16,6 +16,9 @@
  * with notifications going to colorpool_test.test_notifications
  * (tests/notifications-stub.preload.cjs). Signs in as admin with TEST_TOKEN_1,
  * marking TEST_UID_1 as an admin for the run and putting it back afterwards.
+ * Automatic payouts (Config auto_payout_enabled) are off for the run, so an
+ * approval marks a withdrawal as paid at once; tests/auto-payout.test.js
+ * covers them. The setting is put back afterwards.
  * Every document it made is deleted at the end; the database is not dropped.
  *
  *     node tests/admin-money.test.js
@@ -43,6 +46,7 @@ let server = null;
 let logFd = null;
 let targetConfirmed = false;
 let adminBefore; // undefined: not read yet; null: no such user before the run
+let payoutSettingBefore; // the same, for Config auto_payout_enabled
 let failures = 0;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -103,6 +107,8 @@ async function main() {
 
     adminBefore = await User.findOne({ userId: ADMIN_UID }).select('isAdmin').lean();
     await User.updateOne({ userId: ADMIN_UID }, { $set: { isAdmin: true } }, { upsert: true });
+    payoutSettingBefore = await db.collection('configs').findOne({ key: 'auto_payout_enabled' });
+    await db.collection('configs').updateOne({ key: 'auto_payout_enabled' }, { $set: { value: false } }, { upsert: true });
 
     logFd = fs.openSync(LOG, 'w');
     server = spawn(process.execPath, ['-r', path.join(__dirname, 'notifications-stub.preload.cjs'), 'index.js'], {
@@ -138,7 +144,7 @@ async function main() {
     const n1 = await waitFor(() => notes.findOne({ uid: p1, title: /Withdrawal Rejected/ }));
     check('player told, with the reason', n1 && /Name does not match/.test(n1.body), n1 ? n1.body : 'none');
     const r1b = await asAdmin('POST', '/admin/withdrawal-action', { transactionId: String(w1._id), action: 'reject', notes: 'again' });
-    check('rejecting it again is refused', r1b.status === 400 && r1b.body.error === 'Invalid transaction', r1b.status + ' ' + JSON.stringify(r1b.body));
+    check('rejecting it again is refused', r1b.status === 400 && r1b.body.error === 'This withdrawal has already been dealt with.', r1b.status + ' ' + JSON.stringify(r1b.body));
     check('still refunded once', (await User.findOne({ userId: p1 }).lean()).balance === 500000 && (await Transaction.countDocuments({ userId: p1, type: 'refund' })) === 1);
 
     console.log('\n  [2] Approve a withdrawal');
@@ -260,6 +266,11 @@ async function cleanup() {
     const names = (await db.listCollections().toArray()).map(c => c.name).filter(n => !n.startsWith('system.'));
     for (const name of names) {
         await db.collection(name).deleteMany({ $or: [{ userId: tagRe }, { uid: tagRe }, { referrerId: tagRe }, { referredUserId: tagRe }] });
+    }
+    if (payoutSettingBefore !== undefined) {
+        const configs = db.collection('configs');
+        if (payoutSettingBefore === null) await configs.deleteOne({ key: 'auto_payout_enabled' });
+        else await configs.updateOne({ key: 'auto_payout_enabled' }, { $set: { value: payoutSettingBefore.value } });
     }
     if (adminBefore !== undefined) {
         const users = db.collection('users');

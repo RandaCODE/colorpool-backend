@@ -36,6 +36,7 @@ const { LAGOS_TZ, startOfLagosDay } = require("./utils/lagosTime");
 const kycStore = require("./utils/kycStore");
 const payoutRules = require("./utils/payoutIdentity");
 const bankLookup = require("./utils/bankLookup");
+const payouts = require("./utils/payouts");
 
 // Force stable DNS for MongoDB Atlas
 dns.setServers(['8.8.8.8', '8.8.4.4']);
@@ -634,6 +635,8 @@ const io = new Server(server, {
 
 // Namespaces
 const adminIo = io.of("/admin");
+// Automatic payouts tell the player and the admin app as they go.
+payouts.init({ io, adminIo, createNotification, invalidateAdminStats });
 const supportIo = io.of("/support");
 const adminSupportIo = io.of("/admin/support");
 
@@ -698,8 +701,12 @@ const schemas = {
     }),
     adminAction: Joi.object({
         transactionId: Joi.string().required(),
-        action: Joi.string().valid('approve', 'reject').required(),
-        notes: Joi.string().allow('').max(500)
+        // approve / reject: a withdrawal waiting for review (reject on an
+        // approved one refunds it, once Paystack confirms nothing was paid).
+        // retry, check, mark_paid, otp: an approved one being paid (utils/payouts.js).
+        action: Joi.string().valid('approve', 'reject', 'retry', 'check', 'mark_paid', 'otp').required(),
+        notes: Joi.string().allow('').max(500),
+        otp: Joi.string().pattern(/^\d{4,8}$/).when('action', { is: 'otp', then: Joi.required(), otherwise: Joi.forbidden() })
     }),
     adjustBalance: Joi.object({
         userId: Joi.string().required(),
@@ -2648,7 +2655,25 @@ app.post('/paystack/webhook', checkFinancialReadiness, async (req, res) => {
         const b = Buffer.from(signature, 'utf8');
         if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(401);
 
-        if (req.body?.event !== 'charge.success') return res.sendStatus(200);
+        const event = req.body?.event;
+        // A payout to a player (utils/payouts.js). As with a deposit, the body
+        // is only a hint: Paystack's own record of the transfer is what counts.
+        if (event === 'transfer.success' || event === 'transfer.failed' || event === 'transfer.reversed') {
+            const transferRef = String(req.body?.data?.reference || '').trim();
+            // Not one of ours (a transfer made in the Paystack dashboard, say).
+            if (!payouts.isPayoutReference(transferRef)) return res.sendStatus(200);
+            try {
+                await payouts.refreshFromPaystack(transferRef, 'paystack');
+            } catch (err) {
+                if (err.unreachable) {
+                    console.error('[WEBHOOK] payout', transferRef, 'could not be checked with Paystack; Paystack will send it again:', err.message);
+                    return res.sendStatus(500);
+                }
+                throw err;
+            }
+            return res.sendStatus(200);
+        }
+        if (event !== 'charge.success') return res.sendStatus(200);
 
         const reference = String(req.body?.data?.reference || '').trim();
         if (!reference || reference.length > 128 || !/^[A-Za-z0-9._-]+$/.test(reference)) return res.sendStatus(200);
@@ -2676,6 +2701,40 @@ app.post('/paystack/webhook', checkFinancialReadiness, async (req, res) => {
         }
         console.error('[WEBHOOK] Processing error, Paystack will retry:', error.message);
         return res.sendStatus(500);
+    }
+});
+
+// Paystack's approval URL (Paystack dashboard: Settings > Preferences >
+// Transfer approvals). Before any transfer leaves the Paystack balance,
+// Paystack asks here: 200 says yes, anything else no. Yes only for a
+// withdrawal an admin approved that this server is sending right now, for the
+// same amount to the same account (utils/payouts.js approvalDecision), so a
+// transfer started any other way, with a leaked key for one, is refused.
+app.post('/paystack/transfer-approval', checkFinancialReadiness, async (req, res) => {
+    try {
+        if (!PAYSTACK_SECRET_KEY) return res.status(400).json({});
+        // Checked whenever Paystack signs the request. Its published samples do
+        // not say whether it does, so an unsigned one is not refused for that
+        // alone: the answer only ever approves a transfer this server asked for.
+        const signature = String(req.headers['x-paystack-signature'] || '');
+        if (signature) {
+            const expected = req.rawBody ? crypto.createHmac('sha512', PAYSTACK_SECRET_KEY).update(req.rawBody).digest('hex') : '';
+            const a = Buffer.from(expected, 'utf8');
+            const b = Buffer.from(signature, 'utf8');
+            if (!expected || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+                console.warn('[transfer-approval] refused: the signature does not match');
+                return res.status(400).json({});
+            }
+        }
+        const decision = await payouts.approvalDecision(req.body);
+        if (!decision.approve) {
+            console.warn('[transfer-approval] refused:', decision.reason);
+            return res.status(400).json({});
+        }
+        return res.status(200).json({});
+    } catch (e) {
+        console.error('[transfer-approval] could not decide, so refused:', e.message);
+        return res.status(400).json({});
     }
 });
 
@@ -2807,8 +2866,16 @@ app.get('/transactions', verifyToken, async (req, res) => {
     if (type === 'game') q.type = { $in: ['bet', 'win'] };
     else if (type === 'finance') q.type = { $in: ['deposit', 'withdrawal', 'bonus', 'bonus_conversion', 'referral_reward', 'refund', 'adjustment'] };
     const txs = await Transaction.find(q).sort({ createdAt: -1 }).limit(50);
-    res.json({ success: true, data: txs.map(mapTx) });
+    res.json({ success: true, data: txs.map(t => forPlayer(mapTx(t))) });
 });
+
+// A player's own record without what is only for the team: how the payout
+// went (Paystack's codes and messages, each admin's step) and which admin
+// handled it. The status says where a withdrawal is.
+function forPlayer(row) {
+    const { bankPayout, processedBy, ...rest } = row;
+    return rest;
+}
 
 // The Verify Fairness screen: any player can look up any finished round, so this
 // carries what checking the result needs (the seeds, the hash and the colour) and
@@ -2880,6 +2947,11 @@ app.post('/claim-bonus', verifyToken, async (req, res) => {
     } catch (e) { res.status(400).json({ success: false, error: e.message }); } finally { session.endSession(); }
 });
 
+// A withdrawal that is not over yet: waiting for review, or approved and on
+// its way through Paystack (utils/payouts.js). A player has one at a time.
+const OPEN_WITHDRAWAL_STATUSES = ['pending', 'processing'];
+const OPEN_WITHDRAWAL_ERROR = "You already have a withdrawal in progress. You can ask for another once it has been paid.";
+
 app.post('/withdraw', checkFinancialReadiness, strictLimiter, verifyToken, validate(schemas.withdraw), async (req, res) => {
     const kobo = Math.floor(req.body.amount * 100);
     const bank = req.body.bankDetails;
@@ -2905,8 +2977,9 @@ app.post('/withdraw', checkFinancialReadiness, strictLimiter, verifyToken, valid
         // Both checked again, atomically, when the money is taken below; here so
         // the bank is not asked about a withdrawal that cannot go ahead.
         if (!(player.balance >= kobo)) return res.status(400).json({ success: false, error: 'Insufficient funds' });
-        if (await Transaction.exists({ userId: req.user.uid, type: 'withdrawal', status: 'pending' })) {
-            return res.status(400).json({ success: false, error: "You already have a withdrawal waiting for review." });
+        // One at a time: waiting for review, or approved and still being paid.
+        if (await Transaction.exists({ userId: req.user.uid, type: 'withdrawal', status: { $in: OPEN_WITHDRAWAL_STATUSES } })) {
+            return res.status(400).json({ success: false, error: OPEN_WITHDRAWAL_ERROR });
         }
         if (!(await bankCheckAllowed(req.user.uid))) return res.status(429).json({ success: false, error: BANK_CHECK_LIMIT_ERROR });
         const check = await payoutRules.checkPayoutAccount(player, bank);
@@ -2916,13 +2989,13 @@ app.post('/withdraw', checkFinancialReadiness, strictLimiter, verifyToken, valid
         let tx = null;
         let balanceAfter = null;
         await session.withTransaction(async () => {
-            const pending = await Transaction.findOne({ userId: req.user.uid, type: 'withdrawal', status: 'pending' }).session(session).select('_id');
-            if (pending) throw new Error("You already have a withdrawal waiting for review.");
+            const pending = await Transaction.findOne({ userId: req.user.uid, type: 'withdrawal', status: { $in: OPEN_WITHDRAWAL_STATUSES } }).session(session).select('_id');
+            if (pending) throw new Error(OPEN_WITHDRAWAL_ERROR);
             const sharedAccount = await Transaction.findOne({
                 type: 'withdrawal',
                 'bankDetails.accountNumber': req.body.bankDetails.accountNumber,
                 userId: { $ne: req.user.uid },
-                status: { $in: ['pending', 'success', 'approved', 'completed', 'paid'] }
+                status: { $in: ['pending', 'processing', 'success', 'approved', 'completed', 'paid'] }
             }).session(session).select('_id');
             if (sharedAccount) throw new Error("This bank account is already linked to another player. Please contact support.");
             const u = await User.findOneAndUpdate({ userId: req.user.uid, balance: { $gte: kobo } }, { $inc: { balance: -kobo } }, { session, new: true });
@@ -3050,9 +3123,22 @@ async function loadAdminStats() {
                 adminDebits: sumIf(isType('adjustment'), { $abs: '$amount' })
             } }
         ]),
+        // Withdrawals not paid yet: waiting for review, and approved but still
+        // on their way (utils/payouts.js), with those an admin should look at.
         Transaction.aggregate([
-            { $match: { type: 'withdrawal', status: 'pending' } },
-            { $group: { _id: null, total: { $sum: { $abs: '$amount' } } } }
+            { $match: { type: 'withdrawal', status: { $in: ['pending', 'processing'] } } },
+            { $group: {
+                _id: null,
+                total: { $sum: { $abs: '$amount' } },
+                reviewCount: { $sum: { $cond: [{ $eq: ['$status', 'pending'] }, 1, 0] } },
+                reviewTotal: { $sum: { $cond: [{ $eq: ['$status', 'pending'] }, { $abs: '$amount' }, 0] } },
+                payingCount: { $sum: { $cond: [{ $eq: ['$status', 'processing'] }, 1, 0] } },
+                payingTotal: { $sum: { $cond: [{ $eq: ['$status', 'processing'] }, { $abs: '$amount' }, 0] } },
+                attentionCount: { $sum: { $cond: [{ $and: [
+                    { $eq: ['$status', 'processing'] },
+                    { $in: [{ $ifNull: ['$bankPayout.state', ''] }, payouts.ATTENTION_STATES] }
+                ] }, 1, 0] } }
+            } }
         ]),
         Round.aggregate([
             { $group: {
@@ -3084,7 +3170,15 @@ async function loadAdminStats() {
         todayWithdrawals: naira(fin.todayWithdrawals),
         todayNetCashFlow: naira(fin.todayDeposits) - naira(fin.todayWithdrawals),
         currentWalletLiability: naira(userStats[0]?.totalLiability),
+        // Owed for withdrawals not paid yet, approved ones on their way
+        // included, so the reserve (deposits - paid - this) stays right.
         pendingWithdrawalLiability: naira(pendingWithdrawalAgg[0]?.total),
+        // Of that: waiting for review, and approved but not paid yet.
+        withdrawalsAwaitingReview: pendingWithdrawalAgg[0]?.reviewCount || 0,
+        withdrawalsAwaitingReviewAmount: naira(pendingWithdrawalAgg[0]?.reviewTotal),
+        withdrawalsBeingPaid: pendingWithdrawalAgg[0]?.payingCount || 0,
+        withdrawalsBeingPaidAmount: naira(pendingWithdrawalAgg[0]?.payingTotal),
+        payoutsNeedingAttention: pendingWithdrawalAgg[0]?.attentionCount || 0,
         totalBets: naira(gme.totalBets),
         totalPayout: naira(gme.totalPayout),
         // Stakes lost by players minus winnings paid, from the rounds. Free-bet
@@ -3182,16 +3276,76 @@ app.post('/admin/force-winner', verifyAdmin, async (req, res) => {
     res.json({ success: true, message: `Forced winner set to ${color}` });
 });
 
+// The withdrawals for the admin app, by where they are (?status=):
+//   pending     submitted, waiting for review (the default, as before)
+//   processing  approved and being paid; attention: those of them an admin
+//               should look at (utils/payouts.js ATTENTION_STATES)
+//   success     paid; rejected: turned down or refunded
+//   approved    processing and success together; all: every one
+// Each comes with its whole payout history (bankPayout) and the player's
+// email; counts gives the number in each, for the tabs.
+const WITHDRAWAL_VIEWS = {
+    pending: { status: 'pending' },
+    processing: { status: 'processing' },
+    attention: { status: 'processing', 'bankPayout.state': { $in: payouts.ATTENTION_STATES } },
+    approved: { status: { $in: ['processing', 'success'] } },
+    success: { status: 'success' },
+    rejected: { status: 'rejected' },
+    all: {}
+};
+
 app.get('/admin/withdrawals', verifyAdmin, async (req, res) => {
     try {
-        const withdrawals = await Transaction.find({ type: 'withdrawal', status: 'pending' }).sort({ createdAt: -1 });
-        res.json({ success: true, data: withdrawals.map(mapTx) });
-    } catch (e) { res.status(500).json({ success: false }); }
+        const view = Object.prototype.hasOwnProperty.call(WITHDRAWAL_VIEWS, req.query.status) ? req.query.status : 'pending';
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
+        const q = { type: 'withdrawal', ...WITHDRAWAL_VIEWS[view] };
+        const [rows, total, byStatus, attention] = await Promise.all([
+            Transaction.find(q).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+            Transaction.countDocuments(q),
+            Transaction.aggregate([{ $match: { type: 'withdrawal' } }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
+            Transaction.countDocuments({ type: 'withdrawal', ...WITHDRAWAL_VIEWS.attention })
+        ]);
+        const players = await User.find({ userId: { $in: [...new Set(rows.map(r => r.userId))] } }).select('userId email').lean();
+        const emailOf = new Map(players.map(p => [p.userId, p.email]));
+        const counts = { pending: 0, processing: 0, success: 0, rejected: 0, attention };
+        for (const s of byStatus) if (['pending', 'processing', 'success', 'rejected'].includes(s._id)) counts[s._id] = s.n;
+        res.json({
+            success: true,
+            data: rows.map(r => ({ ...mapTx(r), playerEmail: emailOf.get(r.userId) || null })),
+            counts, view, page, limit, total
+        });
+    } catch (e) {
+        console.error('[admin/withdrawals]', e.message);
+        res.status(500).json({ success: false, error: 'Could not load the withdrawals. Please try again.' });
+    }
 });
 
 app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction), async (req, res) => {
-    const { transactionId, action, notes } = req.body;
+    const { transactionId, action, notes, otp } = req.body;
     if (!mongoose.isValidObjectId(transactionId)) return res.status(400).json({ success: false, error: "Invalid transaction" });
+    // Who did it, for the payout history: the admin's uid and email.
+    const by = { uid: req.user.uid, name: req.user.email || req.user.uid };
+    const reply = r => r.ok
+        ? res.json({ success: true, data: { status: r.status, payoutState: r.payoutState, message: r.message } })
+        : res.status(400).json({ success: false, error: r.error });
+    let auto = false;
+    try {
+        // After approval it is the payout's business (utils/payouts.js). There
+        // "reject" sends the money back to the wallet, once Paystack confirms
+        // that nothing was paid.
+        if (action !== 'approve' && action !== 'reject') return reply(await payouts.adminAction(transactionId, action, { by, notes, otp }));
+        const current = await Transaction.findById(transactionId).select('type status').lean();
+        if (!current || current.type !== 'withdrawal') return res.status(400).json({ success: false, error: "Invalid transaction" });
+        if (action === 'reject' && current.status === 'processing') return reply(await payouts.adminAction(transactionId, 'refund', { by, notes }));
+        if (current.status !== 'pending') {
+            return res.status(400).json({ success: false, error: current.status === 'processing' ? 'Already approved: it is being paid.' : 'This withdrawal has already been dealt with.' });
+        }
+        auto = action === 'approve' && await payouts.autoPayoutEnabled();
+    } catch (e) {
+        console.error('[admin/withdrawal-action]', e.message);
+        return res.status(500).json({ success: false, error: 'Something went wrong. Reload and look at the withdrawal again.' });
+    }
     const session = await mongoose.startSession();
     // Sent once the change is committed. It used to go out from inside the
     // transaction, so a reject that failed to save still told the player their
@@ -3206,8 +3360,22 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
             if (!tx || tx.type !== 'withdrawal' || tx.status !== 'pending') throw new Error("Invalid transaction");
 
             if (action === 'approve') {
-                tx.status = 'success';
-                await User.findOneAndUpdate({ userId: tx.userId }, { $inc: { totalWithdrawn: Math.abs(tx.amount) } }, { session });
+                const now = new Date();
+                if (auto) {
+                    // Paid through Paystack straight after this commits
+                    // (utils/payouts.js); the player's total withdrawn goes up
+                    // once Paystack confirms that the money arrived.
+                    tx.status = 'processing';
+                    tx.bankPayout = { state: 'queued', v: 1, attempt: 0, updatedAt: now,
+                        history: [payouts.entry(by, 'approved', notes ? 'Approved: ' + notes : 'Approved')] };
+                } else {
+                    // Automatic payouts are off (Config auto_payout_enabled): the
+                    // money is sent by hand, as before.
+                    tx.status = 'success';
+                    tx.bankPayout = { state: 'manual', v: 1, paidAt: now, updatedAt: now,
+                        history: [payouts.entry(by, 'approved', 'Approved; automatic payouts are off, so it is paid by hand' + (notes ? ': ' + notes : ''))] };
+                    await User.findOneAndUpdate({ userId: tx.userId }, { $inc: { totalWithdrawn: Math.abs(tx.amount) } }, { session });
+                }
                 // The first approved withdrawal locks the name and date of birth
                 // it was checked against (utils/payoutIdentity.js). Withdrawals
                 // from before the check carry none, and lock nothing.
@@ -3225,7 +3393,7 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
                 notification = {
                     uid: tx.userId,
                     title: 'Withdrawal Approved ✅',
-                    body: `Your withdrawal for ₦${(Math.abs(tx.amount) / 100).toLocaleString()} has been approved.`,
+                    body: `Your withdrawal for ₦${(Math.abs(tx.amount) / 100).toLocaleString()} has been approved${auto ? ' and is on its way to your bank account' : ''}.`,
                     type: 'withdrawal',
                     priority: 'high',
                     route: '/withdrawal_history',
@@ -3251,6 +3419,8 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
                     idempotencyKey: `with_rej_${tx._id}`
                 };
                 refunded = { userId: tx.userId, balance: u.balance };
+                tx.bankPayout = { v: 1, updatedAt: new Date(),
+                    history: [payouts.entry(by, 'rejected', 'Rejected' + (notes ? ': ' + notes : '') + '; the money went back to the wallet')] };
             }
             tx.adminNotes = notes;
             tx.processedBy = req.user.uid;
@@ -3266,7 +3436,21 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
             .catch(err => console.error('[admin/withdrawal-action] could not mark the name as locked in Firestore:', err.message));
         invalidateAdminStats();
         adminIo.emit("stats_update");
-        res.json({ success: true });
+        adminIo.emit("withdrawal_update", { id: String(transactionId), status: action === 'approve' ? (auto ? 'processing' : 'success') : 'rejected' });
+        // Approved with automatic payouts on: hand it to Paystack now. If that
+        // fails here, the withdrawal stays queued and the next check sends it.
+        if (auto) {
+            let r;
+            try { r = await payouts.startPayout(transactionId, by); }
+            catch (err) {
+                console.error('[admin/withdrawal-action] could not start the payout:', err.message);
+                r = { ok: true, status: 'processing', payoutState: 'queued', message: 'Approved. Sending it to Paystack did not start (' + err.message + '); it will be tried again automatically.' };
+            }
+            return res.json({ success: true, data: { status: r.status, payoutState: r.payoutState, message: r.ok ? r.message : r.error } });
+        }
+        res.json({ success: true, data: action === 'approve'
+            ? { status: 'success', payoutState: 'manual', message: 'Approved. Automatic payouts are off, so pay it by hand.' }
+            : { status: 'rejected', message: 'Rejected: the money is back in the player\'s wallet.' } });
     } catch (e) { res.status(400).json({ success: false, error: e.message }); } finally { session.endSession(); }
 });
 
@@ -3578,6 +3762,9 @@ async function initConfig() {
         { key: 'min_app_build', value: 0, description: 'Oldest app build number allowed to play; older installs are asked to update. 0 = no minimum. Raise it to a release\'s build number to make everyone move to it' },
         { key: 'app_update_url', value: 'https://colorpool.com.ng', description: 'Where the Update button sends players. Must start with https://' },
 
+        // Withdrawals (utils/payouts.js).
+        { key: 'auto_payout_enabled', value: true, description: 'On: approving a withdrawal sends the money to the player\'s bank through Paystack Transfers at once. Off: approving only marks it as paid, and the money is sent by hand' },
+
         // Phase 5: Bonus Configurations
         { key: 'welcome_bonus_enabled', value: true, description: 'Enable Welcome Bonus for new users' },
         { key: 'welcome_bonus', value: 100000, description: 'Welcome Bonus amount in Kobo (₦1000)' },
@@ -3726,6 +3913,11 @@ if (MONGO_URI) {
                 console.log("[STARTUP] Initializing admin configurations...");
                 await initConfig();
                 console.log("✅ [STARTUP] Admin configurations initialized.");
+
+                // Withdrawals on their way are checked with Paystack every few
+                // minutes, in case a webhook was missed (utils/payouts.js).
+                // PAYOUT_RECONCILE_MS changes how often (tests make it rare).
+                payouts.startReconciler({ everyMs: parseInt(process.env.PAYOUT_RECONCILE_MS || '', 10) || undefined });
             } catch (bgErr) {
                 console.error("❌ [STARTUP BACKGROUND ERROR]", bgErr.stack || bgErr.message);
             }

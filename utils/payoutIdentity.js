@@ -19,15 +19,16 @@
 // 4. No ID card is needed until the player's withdrawals reach a total, ₦10m by
 //    default (Config key 'id_check_from_total_withdrawn_naira'). From there on
 //    the identity check in the app (ID card and selfie, approved by an admin)
-//    is required. Pending withdrawals count towards the total, rejected ones
-//    do not.
+//    is required. Pending withdrawals, and approved ones still being paid,
+//    count towards the total; rejected ones do not.
 const { Config, Transaction } = require('../models');
 const kycStore = require('./kycStore');
 const bankLookup = require('./bankLookup');
 
 const ID_CHECK_CONFIG_KEY = 'id_check_from_total_withdrawn_naira';
 const DEFAULT_ID_CHECK_FROM_NAIRA = 10000000;
-const COUNTED_WITHDRAWAL_STATUSES = ['pending', 'success'];
+// 'processing': approved, the money on its way through Paystack (utils/payouts.js).
+const COUNTED_WITHDRAWAL_STATUSES = ['pending', 'processing', 'success'];
 // A bank's answer is reused for a week, so saving the account and then
 // withdrawing to it asks Paystack once.
 const LOOKUP_REUSE_MS = 7 * 24 * 60 * 60 * 1000;
