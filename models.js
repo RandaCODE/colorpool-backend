@@ -213,6 +213,8 @@ const betSchema = new mongoose.Schema({
 betSchema.index({ userId: 1, time: -1 });
 betSchema.index({ roundId: 1, settled: 1 });
 betSchema.index({ outboxStatus: 1 });
+// The weekly leaderboard counts a week's bets (utils/promotions.js).
+betSchema.index({ time: 1 });
 
 // A withdrawal's payment into the player's bank (utils/payouts.js explains
 // the states). v counts the changes, so two updates can never both act on the
@@ -255,6 +257,9 @@ const transactionSchema = new mongoose.Schema({
   isFreeBet: { type: Boolean, default: false },
   balanceAfter: { type: Number },
   description: { type: String },
+  // On a 'free_bet' row given by a promotion (utils/promotions.js):
+  // 'first_deposit' or 'leaderboard'. The admin's cost figures add these up.
+  promo: { type: String },
   // 'rejected': a withdrawal an admin turned down (its money is refunded in a
   // separate 'refund' row). Without it in this list the reject could not be saved.
   // 'processing': a withdrawal an admin approved whose money is on its way
@@ -335,6 +340,29 @@ ownerPayoutSchema.index({ open: 1 }, { unique: true, partialFilterExpression: { 
 ownerPayoutSchema.index({ 'bankPayout.references': 1 });
 ownerPayoutSchema.index({ 'bankPayout.state': 1, 'bankPayout.updatedAt': 1 });
 ownerPayoutSchema.index({ createdAt: -1 });
+
+// One per finished week of the weekly leaderboard (utils/promotions.js): who
+// won what. weekId is unique, so a week's prizes can only ever be given once,
+// however many servers try. 'skipped': the leaderboard was off when it ended.
+const leaderboardAwardSchema = new mongoose.Schema({
+  weekId: { type: String, required: true, unique: true }, // the Monday, Nigeria time: '2026-12-28'
+  startsAt: Date,
+  endsAt: Date,
+  status: { type: String, enum: ['paid', 'skipped'], default: 'paid' },
+  reason: String,
+  minStake: Number, // KOBO
+  winners: [{
+    _id: false,
+    rank: Number,
+    userId: String,
+    username: String,
+    entries: Number,
+    prize: Number   // KOBO, paid as a free bet
+  }],
+  totalPrize: { type: Number, default: 0 }, // KOBO
+  createdAt: { type: Date, default: Date.now }
+});
+leaderboardAwardSchema.index({ endsAt: -1 });
 
 const roundSchema = new mongoose.Schema({
   roundId: { type: String, unique: true, index: true },
@@ -464,6 +492,7 @@ module.exports = {
   ReferralHistory: mongoose.model('ReferralHistory', referralHistorySchema),
   ReferralTransaction: mongoose.model('ReferralTransaction', referralTransactionSchema),
   OwnerPayout: mongoose.model('OwnerPayout', ownerPayoutSchema),
+  LeaderboardAward: mongoose.model('LeaderboardAward', leaderboardAwardSchema),
   SupportTicket,
   TicketMessage,
   AdminNote

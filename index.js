@@ -38,6 +38,7 @@ const payoutRules = require("./utils/payoutIdentity");
 const bankLookup = require("./utils/bankLookup");
 const payouts = require("./utils/payouts");
 const ownerPayouts = require("./utils/ownerPayouts");
+const promotions = require("./utils/promotions");
 
 // Force stable DNS for MongoDB Atlas
 dns.setServers(['8.8.8.8', '8.8.4.4']);
@@ -639,6 +640,8 @@ const adminIo = io.of("/admin");
 // Automatic payouts tell the player and the admin app as they go.
 payouts.init({ io, adminIo, createNotification, invalidateAdminStats });
 ownerPayouts.init({ adminIo });
+// The weekly leaderboard's prize messages go out through the player sockets.
+promotions.init({ io, adminIo });
 const supportIo = io.of("/support");
 const adminSupportIo = io.of("/admin/support");
 
@@ -710,6 +713,20 @@ const schemas = {
         notes: Joi.string().allow('').max(500),
         otp: Joi.string().pattern(/^\d{4,8}$/).when('action', { is: 'otp', then: Joi.required(), otherwise: Joi.forbidden() })
     }),
+    // Promotions (utils/promotions.js). Amounts in naira; each part optional.
+    promotions: Joi.object({
+        firstDeposit: Joi.object({
+            enabled: Joi.boolean(),
+            percent: Joi.number().integer().min(1).max(100),
+            max: Joi.number().min(1).max(1000000),
+            minDeposit: Joi.number().min(1).max(1000000)
+        }),
+        leaderboard: Joi.object({
+            enabled: Joi.boolean(),
+            minStake: Joi.number().min(1).max(1000000),
+            prizes: Joi.array().items(Joi.number().min(0).max(1000000)).min(1).max(10)
+        })
+    }).or('firstDeposit', 'leaderboard'),
     // The owner's money out of the Paystack balance (utils/ownerPayouts.js).
     // Naira. No bank details: the account is fixed in the server's settings.
     ownerWithdrawal: Joi.object({
@@ -2590,10 +2607,9 @@ async function creditSuccessfulDeposit({ reference, userId, amount }) {
                         throw missing;
                     }
 
-                    // The first-deposit bonus belongs to the first deposit alone.
-                    if (user.totalDeposited === 0) {
-                        await awardBonus(io, userId, 'FIRST_DEPOSIT_BONUS', session, null, { depositAmount: amount });
-                    }
+                    // The first deposit free bet belongs to the first deposit alone; it
+                    // is given below, once the deposit itself is recorded.
+                    const isFirstDeposit = !(user.totalDeposited > 0);
 
                     // Referral deposit requirement: every deposit counts toward the total.
                     // It used to be checked on the first deposit only, and that one deposit
@@ -2645,6 +2661,14 @@ async function creditSuccessfulDeposit({ reference, userId, amount }) {
                         icon: 'check_circle',
                         idempotencyKey: `dep_success_${reference}`
                     });
+
+                    // The first deposit free bet (utils/promotions.js). It replaced the
+                    // First Deposit Bonus, which put up to N5,000 into the bonus wallet,
+                    // where wagering could turn it into withdrawable cash. Its message
+                    // goes out after the commit, after the deposit's.
+                    if (isFirstDeposit) {
+                        await promotions.firstDepositFreeBet({ userId, depositKobo: amount, session, notify: postCommit });
+                    }
         });
         // Committed: the deposit message, and those for any referral free bets this
         // deposit completed, can go out now.
@@ -2907,6 +2931,30 @@ const PUBLIC_ROUND_FIELDS = 'roundId createdAt winner winningColor serverSeed se
 app.get('/round/:roundId', verifyToken, async (req, res) => {
     const r = await Round.findOne({ roundId: req.params.roundId }).select('-_id ' + PUBLIC_ROUND_FIELDS).lean();
     res.json({ success: true, data: r });
+});
+
+// The weekly leaderboard (utils/promotions.js): this week so far, the player's
+// own place and last week's winners. Players are shown by their public name
+// only, never their account id.
+app.get('/leaderboard', verifyToken, async (req, res) => {
+    try {
+        res.json({ success: true, data: await promotions.leaderboardFor(req.user.uid) });
+    } catch (e) {
+        console.error('[leaderboard]', e.message);
+        res.status(500).json({ success: false, error: 'Could not load the leaderboard. Please try again.' });
+    }
+});
+
+// What the deposit screen offers: the first deposit free bet, while the player
+// has not deposited yet, and whether the leaderboard is on.
+app.get('/promotions', verifyToken, async (req, res) => {
+    try {
+        const [firstDeposit, s] = await Promise.all([promotions.firstDepositOffer(req.user.uid), promotions.settings()]);
+        res.json({ success: true, data: { firstDeposit, leaderboard: { enabled: s.leaderboard.enabled } } });
+    } catch (e) {
+        console.error('[promotions]', e.message);
+        res.status(500).json({ success: false, error: 'Something went wrong. Please try again.' });
+    }
 });
 
 // The daily bonus: a ₦100 free bet once every 24 hours. Like the referral free
@@ -3478,6 +3526,26 @@ app.post('/admin/withdrawal-action', verifyAdmin, validate(schemas.adminAction),
     } catch (e) { res.status(400).json({ success: false, error: e.message }); } finally { session.endSession(); }
 });
 
+// ---- Promotions (utils/promotions.js) ----
+// The first deposit free bet and the weekly leaderboard: their settings, what
+// they have given so far, this week's standings and past weeks' winners.
+app.get('/admin/promotions', verifyAdmin, async (req, res) => {
+    try {
+        res.json({ success: true, data: await promotions.adminOverview() });
+    } catch (e) {
+        console.error('[admin/promotions]', e.message);
+        res.status(500).json({ success: false, error: 'Could not load the promotions. Please try again.' });
+    }
+});
+
+app.post('/admin/promotions', verifyAdmin, validate(schemas.promotions), async (req, res) => {
+    try {
+        res.json({ success: true, data: await promotions.updateSettings(req.body, req.user.email || req.user.uid) });
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
 // ---- Owner withdrawals (utils/ownerPayouts.js) ----
 // The owner's money out of the Paystack balance into the business's bank
 // account set in the server's settings (OWNER_PAYOUT_BANK_CODE,
@@ -3829,8 +3897,9 @@ async function initConfig() {
         // Phase 5: Bonus Configurations
         { key: 'welcome_bonus_enabled', value: true, description: 'Enable Welcome Bonus for new users' },
         { key: 'welcome_bonus', value: 100000, description: 'Welcome Bonus amount in Kobo (₦1000)' },
-        { key: 'first_deposit_bonus_enabled', value: true, description: 'Enable First Deposit Bonus' },
-        { key: 'first_deposit_bonus', value: 500000, description: 'First Deposit Bonus amount in Kobo (₦5000)' },
+        // The first deposit free bet and the weekly leaderboard (utils/promotions.js),
+        // changed from Promotions in the admin app.
+        ...promotions.CONFIG_DEFAULTS,
 
         // Phase 8: Conversion & Withdrawal Rules
         { key: 'restrict_withdrawal_with_active_bonus', value: false, description: 'Prevent withdrawal if user has locked bonuses' },
@@ -3838,9 +3907,7 @@ async function initConfig() {
 
         // Default Wagering Requirements per type (can be overriden by campaigns)
         { key: 'welcome_bonus_wagering_multiplier', value: 3, description: 'Wagering requirement multiplier for Welcome Bonus' },
-        { key: 'welcome_bonus_min_rounds', value: 5, description: 'Minimum rounds required for Welcome Bonus' },
-        { key: 'first_deposit_bonus_wagering_multiplier', value: 5, description: 'Wagering requirement multiplier for First Deposit Bonus' },
-        { key: 'first_deposit_bonus_min_rounds', value: 10, description: 'Minimum rounds required for First Deposit Bonus' }
+        { key: 'welcome_bonus_min_rounds', value: 5, description: 'Minimum rounds required for Welcome Bonus' }
     ];
 
     // Settings no code reads any more. Left in the database they look like
@@ -3848,7 +3915,9 @@ async function initConfig() {
     // force, min_referral_deposit, was N5,000, and settings are edited by hand.
     // referral_reward_wagering_multiplier belonged to the cash reward the free bet
     // replaced; referral_qualification_enabled was never read at all.
-    const retiredConfigKeys = ['min_deposit_for_referral', 'referral_qualification_enabled', 'referral_reward_wagering_multiplier'];
+    // The first_deposit_bonus keys belonged to the First Deposit Bonus, which the
+    // first deposit free bet replaced (utils/promotions.js).
+    const retiredConfigKeys = ['min_deposit_for_referral', 'referral_qualification_enabled', 'referral_reward_wagering_multiplier', ...promotions.RETIRED_CONFIG_KEYS];
 
     await Promise.all(defaultConfig.map(async (conf) => {
         try {
@@ -3981,6 +4050,14 @@ if (MONGO_URI) {
                 payouts.startReconciler({ everyMs: parseInt(process.env.PAYOUT_RECONCILE_MS || '', 10) || undefined });
                 // The same for owner withdrawals (utils/ownerPayouts.js).
                 ownerPayouts.startReconciler({ everyMs: parseInt(process.env.PAYOUT_RECONCILE_MS || '', 10) || undefined });
+                // The weekly leaderboard: records when it first ran, then gives out
+                // each finished week's prizes (utils/promotions.js).
+                try {
+                    await promotions.ensureStartedAt();
+                    promotions.startAwarder({ everyMs: parseInt(process.env.LEADERBOARD_AWARD_MS || '', 10) || undefined });
+                } catch (promoErr) {
+                    console.error('[STARTUP] Leaderboard not started:', promoErr.message);
+                }
             } catch (bgErr) {
                 console.error("❌ [STARTUP BACKGROUND ERROR]", bgErr.stack || bgErr.message);
             }

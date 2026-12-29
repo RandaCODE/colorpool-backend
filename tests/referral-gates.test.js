@@ -289,6 +289,9 @@ async function main() {
     }
     // The programme has to be on to begin with. Put back as it was at the end.
     await setSetting('referral_enabled', true);
+    // The first deposit free bet (tests/promotions.test.js) would add to the
+    // free bets counted here, so it is off for this test and put back after.
+    await setSetting('first_deposit_free_bet_enabled', false);
 
     // REF signs up through the app's first call, as a real player does, so the
     // code being shared is one the server minted.

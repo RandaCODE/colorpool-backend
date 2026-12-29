@@ -5,6 +5,7 @@ const { User, Bonus, ReferralHistory, ReferralTransaction, Config, Campaign } = 
 const { checkEligibility, claimCampaignReward } = require('../utils/campaignProcessor');
 const { convertBonusToMain, checkWithdrawalEligibility } = require('../utils/conversionProcessor');
 const { testUserFor } = require('../utils/testAuth');
+const promotions = require('../utils/promotions');
 
 // Middleware to verify Firebase token
 async function verifyToken(req, res, next) {
@@ -53,10 +54,10 @@ router.get('/active', verifyToken, async (req, res) => {
 
         const activeBonuses = [];
 
-        // 1. Static Bonuses (Welcome, First Deposit)
+        // 1. Static Bonuses (Welcome). The First Deposit Bonus that was listed here
+        // is replaced by the first deposit free bet, below.
         const staticBonusTypes = [
-            { type: 'WELCOME_BONUS', title: 'Welcome Bonus', description: 'Get a bonus for joining ColorPool!' },
-            { type: 'FIRST_DEPOSIT_BONUS', title: 'First Deposit Bonus', description: 'Bonus on your first successful deposit.' }
+            { type: 'WELCOME_BONUS', title: 'Welcome Bonus', description: 'Get a bonus for joining ColorPool!' }
         ];
 
         for (const b of staticBonusTypes) {
@@ -73,6 +74,20 @@ router.get('/active', verifyToken, async (req, res) => {
             activeBonuses.push({
                 ...b,
                 amount: amount / 100,
+                status: 'AVAILABLE',
+                claimMethod: 'AUTO'
+            });
+        }
+
+        // The first deposit free bet (utils/promotions.js), while the player has
+        // not deposited. A free bet, so it never sits in the bonus wallet.
+        const fd = await promotions.firstDepositOffer(userId);
+        if (fd.available) {
+            activeBonuses.push({
+                type: 'FIRST_DEPOSIT_FREE_BET',
+                title: 'First Deposit Free Bet',
+                description: `Deposit ₦${fd.minDeposit.toLocaleString()} or more for the first time and get ${fd.percent}% of it as a free bet, up to ₦${fd.max.toLocaleString()}. Use it within ${fd.expiryDays} day${fd.expiryDays === 1 ? '' : 's'}. If it wins, you keep the winnings; the free stake is not returned.`,
+                amount: fd.max,
                 status: 'AVAILABLE',
                 claimMethod: 'AUTO'
             });
