@@ -581,5 +581,5 @@ function startReconciler({ everyMs = 3 * 60 * 1000, minAgeMs } = {}) {
 module.exports = {
     init, autoPayoutEnabled, startPayout, adminAction, refreshFromPaystack, approvalDecision,
     transferRequestsIn, isPayoutReference, referenceFor, entry, reconcileOnce, startReconciler,
-    ATTENTION_STATES, AUTO_PAYOUT_KEY
+    ATTENTION_STATES, SETTLE_FROM, AUTO_PAYOUT_KEY
 };

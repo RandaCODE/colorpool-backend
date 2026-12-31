@@ -186,7 +186,28 @@ const userSchema = new mongoose.Schema({
   // Bonus Fields
   bonusWallet: { type: Number, default: 0 },
   totalBonusEarned: { type: Number, default: 0 },
-  totalClaimedBonuses: { type: Number, default: 0 }
+  totalClaimedBonuses: { type: Number, default: 0 },
+
+  // Responsible gambling (utils/responsibleGaming.js), set by the player only.
+  // Deposit limits in kobo per rolling 24 hours, 7 days and 30 days (null = no
+  // limit); pending holds raises and removals that wait 24 hours, as
+  // { daily: { value, effectiveAt }, ... }. A break or self-exclusion stops
+  // deposits and bets until excludedUntil, or for good if excludedPermanently.
+  rg: {
+    limits: {
+      daily: { type: Number, default: null },
+      weekly: { type: Number, default: null },
+      monthly: { type: Number, default: null }
+    },
+    pending: { type: mongoose.Schema.Types.Mixed, default: undefined },
+    limitsUpdatedAt: { type: Date, default: null },
+    excludedUntil: { type: Date, default: null },
+    excludedPermanently: { type: Boolean, default: false },
+    exclusionKind: { type: String, enum: ['break', 'self_exclusion', null], default: null },
+    exclusionStartedAt: { type: Date, default: null },
+    reminderMinutes: { type: Number, default: 0 },
+    adultConfirmedAt: { type: Date, default: null }
+  }
 });
 
 const betSchema = new mongoose.Schema({

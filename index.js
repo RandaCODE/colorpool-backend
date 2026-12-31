@@ -39,6 +39,8 @@ const bankLookup = require("./utils/bankLookup");
 const payouts = require("./utils/payouts");
 const ownerPayouts = require("./utils/ownerPayouts");
 const promotions = require("./utils/promotions");
+const responsibleGaming = require("./utils/responsibleGaming");
+const payoutSettings = require("./utils/payoutSettings");
 
 // Force stable DNS for MongoDB Atlas
 dns.setServers(['8.8.8.8', '8.8.4.4']);
@@ -739,6 +741,29 @@ const schemas = {
         notes: Joi.string().allow('').max(300),
         otp: Joi.string().pattern(/^\d{4,8}$/).when('action', { is: 'otp', then: Joi.required(), otherwise: Joi.forbidden() })
     }),
+    // Responsible gambling (utils/responsibleGaming.js). Naira; null removes a
+    // limit; a period left out is unchanged.
+    rgLimits: Joi.object({
+        daily: Joi.number().strict().min(responsibleGaming.MIN_LIMIT_NAIRA).max(responsibleGaming.MAX_LIMIT_NAIRA).allow(null),
+        weekly: Joi.number().strict().min(responsibleGaming.MIN_LIMIT_NAIRA).max(responsibleGaming.MAX_LIMIT_NAIRA).allow(null),
+        monthly: Joi.number().strict().min(responsibleGaming.MIN_LIMIT_NAIRA).max(responsibleGaming.MAX_LIMIT_NAIRA).allow(null)
+    }).or('daily', 'weekly', 'monthly'),
+    rgBreak: Joi.object({
+        kind: Joi.string().valid('break', 'self_exclusion').required(),
+        days: Joi.number().strict().integer().when('permanent', { is: true, then: Joi.forbidden(), otherwise: Joi.required() }),
+        permanent: Joi.boolean().strict(),
+        // The app asks the player to confirm first; a request without this is
+        // refused, so nothing can start a break by accident.
+        confirm: Joi.boolean().strict().valid(true).required()
+    }),
+    rgReminder: Joi.object({
+        minutes: Joi.number().strict().integer().valid(...responsibleGaming.REMINDER_MINUTES).required()
+    }),
+    // Paying by hand (utils/payoutSettings.js).
+    payoutSettings: Joi.object({
+        payoutNotice: Joi.string().trim().min(5).max(payoutSettings.MAX_NOTICE_LENGTH),
+        starterLimit: Joi.number().strict().integer().min(0).max(1000000000)
+    }).or('payoutNotice', 'starterLimit'),
     adjustBalance: Joi.object({
         userId: Joi.string().required(),
         // Naira; negative for a debit. A zero adjustment did nothing but leave an
@@ -2397,6 +2422,10 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
             actualRoundId = activeRound.roundId;
 
             let user;
+            // A player on a break or self-excluded (utils/responsibleGaming.js)
+            // matches neither update below. Part of the same filter, so it costs
+            // nothing on the way; only a bet that fails reads why.
+            const notOnBreak = responsibleGaming.playAllowedFilter(new Date());
             if (useFreeBet) {
                 // Funded from the referral free bet; the cash balance is not
                 // touched. The expiry is part of the update filter itself, so an
@@ -2404,18 +2433,18 @@ app.post('/bet', checkGameReadiness, checkFinancialReadiness, strictLimiter, ver
                 // request and a phone with its clock wound back all fail here the
                 // same way, with no window between a check and the debit.
                 user = await User.findOneAndUpdate(
-                    { userId: req.user.uid, freeBetBalance: { $gte: kobo }, freeBetExpiresAt: { $gt: new Date() } },
+                    { userId: req.user.uid, freeBetBalance: { $gte: kobo }, freeBetExpiresAt: { $gt: new Date() }, ...notOnBreak },
                     { $inc: { freeBetBalance: -kobo, "stats.totalBets": 1 } },
                     { session, new: true }
                 );
-                if (!user) throw new Error("Your free bet has expired or is less than this stake");
+                if (!user) throw new Error((await responsibleGaming.playBlockMessage(req.user.uid, new Date(), session)) || "Your free bet has expired or is less than this stake");
             } else {
                 user = await User.findOneAndUpdate(
-                    { userId: req.user.uid, balance: { $gte: kobo } },
+                    { userId: req.user.uid, balance: { $gte: kobo }, ...notOnBreak },
                     { $inc: { balance: -kobo, "stats.totalBets": 1 } },
                     { session, new: true }
                 );
-                if (!user) throw new Error("Insufficient funds");
+                if (!user) throw new Error((await responsibleGaming.playBlockMessage(req.user.uid, new Date(), session)) || "Insufficient funds");
             }
             bal = user.balance;
             freeBetBal = liveFreeBetKobo(user);
@@ -2522,6 +2551,14 @@ app.post('/initialize-payment', checkFinancialReadiness, strictLimiter, verifyTo
                 const origin = new URL(req.body.callbackUrl).origin;
                 if (socketAllowedOrigins.includes(origin)) callbackUrl = origin + '/';
             } catch (e) { /* ignore an invalid address */ }
+        }
+        // Breaks, self-exclusion and the player's own deposit limits
+        // (utils/responsibleGaming.js), before Paystack is asked for anything.
+        // Checked when the payment starts: money that has reached Paystack is
+        // always credited.
+        const refusal = await responsibleGaming.depositCheck(req.user.uid, Math.floor(amount * 100));
+        if (refusal) {
+            return res.status(refusal.status).json({ success: false, error: refusal.error, reason: refusal.reason, ...(refusal.period ? { period: refusal.period, remaining: refusal.remaining } : {}) });
         }
         const initPayload = { email: req.body.email, amount: Math.floor(amount * 100), metadata: { userId: req.user.uid } };
         if (callbackUrl) initPayload.callback_url = callbackUrl;
@@ -2957,6 +2994,66 @@ app.get('/promotions', verifyToken, async (req, res) => {
     }
 });
 
+// ---- Responsible gaming (utils/responsibleGaming.js) ----
+// The player's own deposit limits, breaks and self-exclusion, session reminder
+// and 18+ confirmation. Naira. Apps from before these existed never call them,
+// and the limits and breaks still apply to them: deposits and bets check them.
+const rgFail = (res, r) => res.status(r.status || 400).json({ success: false, error: r.error });
+const rgServerError = (res, where, e) => {
+    console.error('[responsible-gaming/' + where + ']', e.message);
+    res.status(500).json({ success: false, error: 'Something went wrong. Please try again.' });
+};
+
+app.get('/responsible-gaming', verifyToken, async (req, res) => {
+    try {
+        res.json({ success: true, data: await responsibleGaming.publicState(req.user.uid) });
+    } catch (e) { rgServerError(res, 'state', e); }
+});
+
+app.post('/responsible-gaming/limits', strictLimiter, verifyToken, validate(schemas.rgLimits), async (req, res) => {
+    try {
+        const r = await responsibleGaming.setLimits(req.user.uid, req.body);
+        if (r.error) return rgFail(res, r);
+        res.json({ success: true, data: { messages: r.messages, state: await responsibleGaming.publicState(req.user.uid) } });
+    } catch (e) { rgServerError(res, 'limits', e); }
+});
+
+app.post('/responsible-gaming/break', strictLimiter, verifyToken, validate(schemas.rgBreak), async (req, res) => {
+    try {
+        const r = await responsibleGaming.startExclusion(req.user.uid, req.body);
+        if (r.error) return rgFail(res, r);
+        console.log('[responsible-gaming] break or self-exclusion started:', req.body.kind, req.body.permanent ? 'permanent' : req.body.days + ' days');
+        res.json({ success: true, data: { message: r.message, state: await responsibleGaming.publicState(req.user.uid) } });
+    } catch (e) { rgServerError(res, 'break', e); }
+});
+
+app.post('/responsible-gaming/reminder', verifyToken, validate(schemas.rgReminder), async (req, res) => {
+    try {
+        const r = await responsibleGaming.setReminder(req.user.uid, req.body.minutes);
+        if (r.error) return rgFail(res, r);
+        res.json({ success: true, data: { reminderMinutes: req.body.minutes } });
+    } catch (e) { rgServerError(res, 'reminder', e); }
+});
+
+app.post('/responsible-gaming/confirm-age', verifyToken, async (req, res) => {
+    try {
+        await responsibleGaming.confirmAdult(req.user.uid);
+        res.json({ success: true });
+    } catch (e) { rgServerError(res, 'confirm-age', e); }
+});
+
+// What the withdraw screens tell players about when they will be paid
+// (utils/payoutSettings.js). Read through a one-minute cache.
+app.get('/payout/info', verifyToken, async (req, res) => {
+    try {
+        const s = await cachedPublicRead('payout-info', 60000, () => payoutSettings.read());
+        res.json({ success: true, data: { notice: s.payoutNotice } });
+    } catch (e) {
+        console.error('[payout/info]', e.message);
+        res.status(500).json({ success: false, error: 'Something went wrong. Please try again.' });
+    }
+});
+
 // The daily bonus: a ₦100 free bet once every 24 hours. Like the referral free
 // bet, a win pays the winnings and the free stake is not returned. It used to be
 // ₦100 of cash, which a player who never deposited could save up and withdraw.
@@ -2982,7 +3079,8 @@ app.post('/claim-bonus', verifyToken, async (req, res) => {
                 { $gt: [{ $ifNull: ['$freeBetExpiresAt', new Date(0)] }, now] }
             ] };
             u = await User.findOneAndUpdate(
-                { userId: req.user.uid, $or: [{ lastBonusClaimTime: { $lt: new Date(now.getTime() - 86400000) } }, { lastBonusClaimTime: null }] },
+                // Not while the player is on a break (utils/responsibleGaming.js).
+                { userId: req.user.uid, $or: [{ lastBonusClaimTime: { $lt: new Date(now.getTime() - 86400000) } }, { lastBonusClaimTime: null }], ...responsibleGaming.playAllowedFilter(now) },
                 [{ $set: {
                     freeBetBalance: { $add: [{ $cond: [live, '$freeBetBalance', 0] }, DAILY_FREE_BET_KOBO] },
                     freeBetExpiresAt: { $cond: [live, { $max: ['$freeBetExpiresAt', expiresAt] }, expiresAt] },
@@ -2991,7 +3089,7 @@ app.post('/claim-bonus', verifyToken, async (req, res) => {
                 } }],
                 { session, new: true, updatePipeline: true }
             );
-            if (!u) throw new Error("Already claimed");
+            if (!u) throw new Error((await responsibleGaming.playBlockMessage(req.user.uid, now, session)) || "Already claimed");
             // Its own type, so it is not listed with the money in the player's
             // wallet history (which showed "bonus" rows as deposits) and never
             // counts as cash in the admin figures.
@@ -3360,6 +3458,9 @@ const WITHDRAWAL_VIEWS = {
     pending: { status: 'pending' },
     processing: { status: 'processing' },
     attention: { status: 'processing', 'bankPayout.state': { $in: payouts.ATTENTION_STATES } },
+    // The payout queue: approved, Paystack did not pay them, and they can be
+    // paid by hand and marked as paid (utils/payouts.js SETTLE_FROM).
+    to_pay: { status: 'processing', 'bankPayout.state': { $in: payouts.SETTLE_FROM } },
     approved: { status: { $in: ['processing', 'success'] } },
     success: { status: 'success' },
     rejected: { status: 'rejected' },
@@ -3372,15 +3473,19 @@ app.get('/admin/withdrawals', verifyAdmin, async (req, res) => {
         const page = Math.max(1, parseInt(req.query.page, 10) || 1);
         const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
         const q = { type: 'withdrawal', ...WITHDRAWAL_VIEWS[view] };
-        const [rows, total, byStatus, attention] = await Promise.all([
-            Transaction.find(q).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+        // Newest first, as before; ?sort=oldest for the payout queue, so the
+        // player who has waited longest is paid first.
+        const order = req.query.sort === 'oldest' ? 1 : -1;
+        const [rows, total, byStatus, attention, toPay] = await Promise.all([
+            Transaction.find(q).sort({ createdAt: order }).skip((page - 1) * limit).limit(limit).lean(),
             Transaction.countDocuments(q),
             Transaction.aggregate([{ $match: { type: 'withdrawal' } }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
-            Transaction.countDocuments({ type: 'withdrawal', ...WITHDRAWAL_VIEWS.attention })
+            Transaction.countDocuments({ type: 'withdrawal', ...WITHDRAWAL_VIEWS.attention }),
+            Transaction.countDocuments({ type: 'withdrawal', ...WITHDRAWAL_VIEWS.to_pay })
         ]);
         const players = await User.find({ userId: { $in: [...new Set(rows.map(r => r.userId))] } }).select('userId email').lean();
         const emailOf = new Map(players.map(p => [p.userId, p.email]));
-        const counts = { pending: 0, processing: 0, success: 0, rejected: 0, attention };
+        const counts = { pending: 0, processing: 0, success: 0, rejected: 0, attention, to_pay: toPay };
         for (const s of byStatus) if (['pending', 'processing', 'success', 'rejected'].includes(s._id)) counts[s._id] = s.n;
         res.json({
             success: true,
@@ -3543,6 +3648,31 @@ app.post('/admin/promotions', verifyAdmin, validate(schemas.promotions), async (
         res.json({ success: true, data: await promotions.updateSettings(req.body, req.user.email || req.user.uid) });
     } catch (e) {
         res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+// ---- Paying by hand (utils/payoutSettings.js) ----
+// The payout-time notice players see, and the Paystack Starter Business limit
+// with what has been collected against it, for the dashboard counter.
+app.get('/admin/payout-settings', verifyAdmin, async (req, res) => {
+    try {
+        res.json({ success: true, data: await payoutSettings.adminView() });
+    } catch (e) {
+        console.error('[admin/payout-settings]', e.message);
+        res.status(500).json({ success: false, error: 'Could not load the payout settings. Please try again.' });
+    }
+});
+
+app.post('/admin/payout-settings', verifyAdmin, validate(schemas.payoutSettings), async (req, res) => {
+    try {
+        await payoutSettings.save(req.body);
+        // This instance shows the new notice at once; others within a minute.
+        publicReadCache.delete('payout-info');
+        console.log('[admin/payout-settings] changed by', req.user.email || req.user.uid, Object.keys(req.body).join(', '));
+        res.json({ success: true, data: await payoutSettings.adminView() });
+    } catch (e) {
+        console.error('[admin/payout-settings]', e.message);
+        res.status(500).json({ success: false, error: 'Could not save the payout settings. Please try again.' });
     }
 });
 
@@ -3893,6 +4023,9 @@ async function initConfig() {
 
         // Withdrawals (utils/payouts.js).
         { key: 'auto_payout_enabled', value: true, description: 'On: approving a withdrawal sends the money to the player\'s bank through Paystack Transfers at once. Off: approving only marks it as paid, and the money is sent by hand' },
+        // Paying by hand: the payout-time notice and the Paystack Starter limit
+        // counter (utils/payoutSettings.js).
+        ...payoutSettings.CONFIG_DEFAULTS,
 
         // Phase 5: Bonus Configurations
         { key: 'welcome_bonus_enabled', value: true, description: 'Enable Welcome Bonus for new users' },
